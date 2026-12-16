@@ -161,14 +161,14 @@ router.delete("/:id", verifyToken, requireRole("operator"), async (req, res, nex
     if (slot.doctorId !== doctor._id) {
       return res.status(403).json({ success: false, message: "Forbidden: you can only delete your own slots." });
     }
-    const confirmed = await collection("appointments").findOne({
+    const booked = await collection("appointments").findOne({
       slotId: slot._id,
-      status: { $in: ["Confirmed", "In-Progress"] },
+      status: { $in: ["Pending", "Confirmed", "In-Progress", "Completed"] },
     });
-    if (confirmed) {
+    if (booked) {
       return res.status(409).json({
         success: false,
-        message: "This slot has a confirmed appointment and cannot be deleted.",
+        message: "This slot has an appointment and cannot be deleted.",
       });
     }
     await slots.deleteOne({ _id: slot._id });
