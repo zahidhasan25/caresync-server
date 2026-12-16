@@ -4,13 +4,19 @@
 const express = require("express");
 const { collection, newId } = require("../db");
 const { verifyToken, requireRole } = require("../middleware/auth");
+const { isPastDate, timesOverlap } = require("../utils");
 
 const router = express.Router();
 
-async function confirmedCollision(doctorId, date, startTime, excludeAppointmentId = null) {
-  const sameTime = await collection("appointments").find({ doctorId, date, startTime });
-  return sameTime.find(
-    (a) => a._id !== excludeAppointmentId && ["Confirmed", "In-Progress", "Completed"].includes(a.status)
+async function confirmedCollision(doctorId, date, startTime, excludeAppointmentId = null, endTime = null) {
+  const sameDay = await collection("appointments").find({ doctorId, date });
+  return sameDay.find(
+    (a) =>
+      a._id !== excludeAppointmentId &&
+      ["Confirmed", "In-Progress", "Completed"].includes(a.status) &&
+      // Exact start match, or any time overlap when endTime is known.
+      (a.startTime === startTime ||
+        (endTime && timesOverlap(startTime, endTime, a.startTime, a.endTime || a.startTime)))
   );
 }
 
@@ -23,6 +29,9 @@ router.post("/", verifyToken, requireRole("patient"), async (req, res, next) => 
     }
     const slot = await collection("slots").findOne({ _id: slotId });
     if (!slot) return res.status(404).json({ success: false, message: "Slot not found." });
+    if (isPastDate(slot.date)) {
+      return res.status(400).json({ success: false, message: "This slot date has already passed. Please choose an upcoming slot." });
+    }
 
     const doctor = await collection("doctors").findOne({ _id: slot.doctorId });
     if (!doctor || doctor.status !== "approved") {
@@ -30,7 +39,7 @@ router.post("/", verifyToken, requireRole("patient"), async (req, res, next) => 
     }
 
     // Challenge 2: reject if this doctor/date/time is already confirmed.
-    const collision = await confirmedCollision(slot.doctorId, slot.date, slot.startTime);
+    const collision = await confirmedCollision(slot.doctorId, slot.date, slot.startTime, null, slot.endTime);
     if (collision) {
       return res.status(409).json({
         success: false,
@@ -60,7 +69,7 @@ router.post("/", verifyToken, requireRole("patient"), async (req, res, next) => 
       fee: slot.fee,
       status: "Pending",
       paymentStatus: "Unpaid",
-      symptoms: symptoms || "",
+      symptoms: String(symptoms || "").slice(0, 1000),
       prescription: "",
       notes: "",
       createdAt: new Date().toISOString(),
@@ -106,6 +115,10 @@ router.patch("/:id/cancel", verifyToken, requireRole("patient"), async (req, res
     }
     await appointments.updateOne(
       { _id: appointment._id },
+      { $set: { status: "Cancelled", updatedAt: new Date().toISOString() } }
+    );
+    await collection("payments").updateMany(
+      { appointmentId: appointment._id, status: "Unpaid" },
       { $set: { status: "Cancelled", updatedAt: new Date().toISOString() } }
     );
     res.json({ success: true, message: "Appointment cancelled successfully." });
@@ -156,10 +169,19 @@ router.patch("/:id/status", verifyToken, requireRole("operator"), async (req, re
         message: `Cannot move appointment from ${appointment.status} to ${status}. Allowed: ${allowed.join(", ") || "none"}.`,
       });
     }
+    // A slot is confirmed by payment, not by the operator alone: confirming
+    // an unpaid booking would create revenue that was never paid and block
+    // the patient from cancelling.
+    if (status === "Confirmed" && appointment.paymentStatus !== "Paid") {
+      return res.status(400).json({
+        success: false,
+        message: "This appointment is not paid yet. It will be confirmed automatically once the patient completes payment.",
+      });
+    }
     // Confirming manually must also respect double-booking prevention.
     if (status === "Confirmed") {
       const collision = await confirmedCollision(
-        appointment.doctorId, appointment.date, appointment.startTime, appointment._id
+        appointment.doctorId, appointment.date, appointment.startTime, appointment._id, appointment.endTime
       );
       if (collision) {
         return res.status(409).json({
@@ -172,6 +194,13 @@ router.patch("/:id/status", verifyToken, requireRole("operator"), async (req, re
       { _id: appointment._id },
       { $set: { status, updatedAt: new Date().toISOString() } }
     );
+    if (status === "Cancelled" && appointment.slotId) {
+      // Free the slot so another patient can book it.
+      await collection("slots").updateOne(
+        { _id: appointment.slotId },
+        { $set: { status: "available", updatedAt: new Date().toISOString() } }
+      );
+    }
     res.json({ success: true, message: `Appointment marked as ${status}.`, data: { ...appointment, status } });
   } catch (err) {
     next(err);
@@ -193,9 +222,15 @@ router.patch("/:id/prescription", verifyToken, requireRole("operator"), async (r
     if (appointment.doctorId !== doctor._id) {
       return res.status(403).json({ success: false, message: "Forbidden: this appointment belongs to another doctor." });
     }
+    if (["Pending", "Cancelled"].includes(appointment.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Prescriptions can only be written for confirmed consultations. This appointment is ${appointment.status}.`,
+      });
+    }
     const updates = {
-      prescription,
-      notes: notes !== undefined ? notes : appointment.notes,
+      prescription: String(prescription).slice(0, 3000),
+      notes: notes !== undefined ? String(notes).slice(0, 3000) : appointment.notes,
       updatedAt: new Date().toISOString(),
     };
     await appointments.updateOne({ _id: appointment._id }, { $set: updates });

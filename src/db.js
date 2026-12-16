@@ -14,10 +14,13 @@ const COLLECTIONS = [
   "tickets",
 ];
 
-let client = null;
-let db = null;
-let useMongo = false;
-let connectPromise = null;
+// Cache on globalThis so serverless invocations in the same container
+// reuse one MongoClient instead of opening a new connection per request.
+const cache = globalThis.__caresyncDb || (globalThis.__caresyncDb = {});
+let client = cache.client || null;
+let db = cache.db || null;
+let useMongo = Boolean(cache.db);
+let connectPromise = cache.connectPromise || null;
 
 const memory = Object.fromEntries(COLLECTIONS.map((name) => [name, []]));
 
@@ -100,6 +103,16 @@ function memoryCollection(name) {
       if (update.$set) Object.assign(found, update.$set);
       return { modifiedCount: 1 };
     },
+    async updateMany(filter, update) {
+      let modifiedCount = 0;
+      for (const doc of arr) {
+        if (matches(doc, filter)) {
+          if (update.$set) Object.assign(doc, update.$set);
+          modifiedCount++;
+        }
+      }
+      return { modifiedCount };
+    },
     async deleteOne(filter) {
       const idx = arr.findIndex((d) => matches(d, filter));
       if (idx === -1) return { deletedCount: 0 };
@@ -136,11 +149,22 @@ function mongoCollection(name) {
     },
     async insertMany(docs) {
       const inserted = docs.map((doc) => ({ _id: doc._id || newId(), ...doc }));
-      if (inserted.length) await col.insertMany(inserted);
+      if (!inserted.length) return { insertedCount: 0, docs: inserted };
+      try {
+        await col.insertMany(inserted, { ordered: false });
+      } catch (err) {
+        // Duplicate-key races (concurrent seed / slot top-up) are fine:
+        // the unique indexes kept the data correct. Anything else is real.
+        if (err.code !== 11000 && !(err.writeErrors || []).every((e) => e.code === 11000)) throw err;
+      }
       return { insertedCount: inserted.length, docs: inserted };
     },
     async updateOne(filter, update) {
       const res = await col.updateOne(filter, update);
+      return { modifiedCount: res.modifiedCount };
+    },
+    async updateMany(filter, update) {
+      const res = await col.updateMany(filter, update);
       return { modifiedCount: res.modifiedCount };
     },
     async deleteOne(filter) {
@@ -161,27 +185,62 @@ function collection(name) {
   return useMongo ? mongoCollection(name) : memoryCollection(name);
 }
 
+async function createIndexes() {
+  // Unique indexes make seed/top-up/booking races safe in Mongo mode.
+  const specs = [
+    ["users", { email: 1 }, { unique: true }],
+    ["departments", { slug: 1 }, { unique: true }],
+    ["doctors", { userId: 1 }, { unique: true, partialFilterExpression: { userId: { $type: "string" } } }],
+    ["slots", { doctorId: 1, date: 1, startTime: 1 }, { unique: true }],
+    ["wishlist", { patientId: 1, doctorId: 1 }, { unique: true }],
+    ["payments", { transactionId: 1 }, { unique: true }],
+    // Double-booking backstop: one active confirmed appointment per
+    // doctor/date/startTime, enforced by MongoDB itself.
+    ["appointments", { doctorId: 1, date: 1, startTime: 1 },
+      { unique: true, partialFilterExpression: { status: { $in: ["Confirmed", "In-Progress", "Completed"] } } }],
+  ];
+  for (const [name, keys, options] of specs) {
+    try {
+      await db.collection(name).createIndex(keys, options);
+    } catch (err) {
+      console.error(`[db] WARNING: could not create index on ${name} (${err.message}). Existing duplicate data may need cleanup.`);
+    }
+  }
+}
+
 async function connect() {
   if (connectPromise) return connectPromise;
   connectPromise = (async () => {
-    const uri = process.env.MONGODB_URI;
+    const uri = (process.env.MONGODB_URI || "").trim();
+    const production = process.env.NODE_ENV === "production";
     if (!uri) {
       useMongo = false;
       console.log("[db] MONGODB_URI not set - running in IN-MEMORY mode (data resets on restart)");
+      if (production) {
+        console.error("[db] *** WARNING: PRODUCTION WITHOUT MONGODB_URI - in-memory data is LOST between serverless instances. Set MONGODB_URI in the hosting dashboard. ***");
+      }
       return;
     }
+    if (uri.includes("<") || uri.includes(">")) {
+      console.error("[db] *** WARNING: MONGODB_URI contains < > angle brackets - remove them around the password, or Atlas auth will fail. ***");
+    }
     try {
-      client = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 });
+      client = new MongoClient(uri, { serverSelectionTimeoutMS: 8000, maxPoolSize: 10 });
       await client.connect();
       db = client.db(process.env.MONGODB_DB_NAME || "caresync");
       useMongo = true;
+      cache.client = client;
+      cache.db = db;
+      await createIndexes();
       console.log("[db] Connected to MongoDB");
     } catch (err) {
       useMongo = false;
-      console.error(`[db] MongoDB connection failed (${err.message}) - falling back to IN-MEMORY mode`);
+      db = null;
+      console.error(`[db] *** MongoDB connection FAILED (${err.message}) - falling back to IN-MEMORY mode. Data will NOT persist. Check the URI, password (no < > brackets), and Atlas Network Access IP whitelist. ***`);
     }
     console.log(`[db] Database mode: ${dbMode()}`);
   })();
+  cache.connectPromise = connectPromise;
   return connectPromise;
 }
 

@@ -21,7 +21,7 @@ router.get("/operator", verifyToken, requireRole("operator"), async (req, res, n
     if (isMongo()) {
       // Challenge 1 aggregation pipeline.
       monthly = await collection("appointments").aggregate([
-        { $match: { doctorId: doctor._id, status: { $in: REVENUE_STATUSES } } },
+        { $match: { doctorId: doctor._id, status: { $in: REVENUE_STATUSES }, paymentStatus: "Paid" } },
         {
           $group: {
             _id: { $substr: ["$date", 0, 7] }, // YYYY-MM
@@ -33,7 +33,7 @@ router.get("/operator", verifyToken, requireRole("operator"), async (req, res, n
         { $sort: { month: 1 } },
       ]);
       const [agg] = await collection("appointments").aggregate([
-        { $match: { doctorId: doctor._id, status: { $in: REVENUE_STATUSES } } },
+        { $match: { doctorId: doctor._id, status: { $in: REVENUE_STATUSES }, paymentStatus: "Paid" } },
         {
           $group: {
             _id: "$doctorId",
@@ -47,7 +47,7 @@ router.get("/operator", verifyToken, requireRole("operator"), async (req, res, n
       totals = agg || { totalAppointments: 0, totalRevenue: 0, averageFee: 0 };
     } else {
       const mine = (await collection("appointments").find({ doctorId: doctor._id }))
-        .filter((a) => REVENUE_STATUSES.includes(a.status));
+        .filter((a) => REVENUE_STATUSES.includes(a.status) && a.paymentStatus === "Paid");
       const byMonth = {};
       for (const a of mine) {
         const month = String(a.date).slice(0, 7);
@@ -93,7 +93,7 @@ router.get("/admin", verifyToken, requireRole("admin"), async (req, res, next) =
     let revenueAgg;
     if (isMongo()) {
       topSpecialties = await collection("appointments").aggregate([
-        { $match: { status: { $in: REVENUE_STATUSES } } },
+        { $match: { status: { $in: REVENUE_STATUSES }, paymentStatus: "Paid" } },
         { $group: { _id: "$department", appointments: { $sum: 1 }, revenue: { $sum: "$fee" } } },
         { $project: { _id: 0, department: "$_id", appointments: 1, revenue: 1 } },
         { $sort: { appointments: -1 } },
@@ -107,7 +107,7 @@ router.get("/admin", verifyToken, requireRole("admin"), async (req, res, next) =
       revenueAgg = agg || { totalRevenue: 0, paidTransactions: 0 };
     } else {
       const appointments = (await collection("appointments").find({}))
-        .filter((a) => REVENUE_STATUSES.includes(a.status));
+        .filter((a) => REVENUE_STATUSES.includes(a.status) && a.paymentStatus === "Paid");
       const byDept = {};
       for (const a of appointments) {
         byDept[a.department] = byDept[a.department] || { department: a.department, appointments: 0, revenue: 0 };

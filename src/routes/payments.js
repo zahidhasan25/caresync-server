@@ -25,16 +25,30 @@ function sslBaseUrl() {
     : "https://sandbox.sslcommerz.com";
 }
 
+// In-process lock so two simultaneous payment confirmations for the same
+// slot cannot both pass the collision check (Mongo also has a partial
+// unique index on confirmed appointments as a backstop).
+let markPaidChain = Promise.resolve();
+function markPaid(payment) {
+  const run = () => markPaidLocked(payment);
+  const result = markPaidChain.then(run, run);
+  markPaidChain = result.catch(() => {});
+  return result;
+}
+
 // Mark a payment Paid and confirm its appointment, respecting double-booking.
-async function markPaid(payment) {
+async function markPaidLocked(payment) {
   const appointments = collection("appointments");
   const appointment = await appointments.findOne({ _id: payment.appointmentId });
   if (!appointment) return { ok: false, message: "Appointment not found for this payment." };
   if (appointment.status === "Cancelled") {
     return { ok: false, message: "This appointment was cancelled and cannot be confirmed." };
   }
+  if (appointment.paymentStatus === "Paid" && appointment.status !== "Pending") {
+    return { ok: true, appointment };
+  }
   const collision = await confirmedCollision(
-    appointment.doctorId, appointment.date, appointment.startTime, appointment._id
+    appointment.doctorId, appointment.date, appointment.startTime, appointment._id, appointment.endTime
   );
   if (collision) {
     return {
@@ -43,10 +57,16 @@ async function markPaid(payment) {
     };
   }
   const now = new Date().toISOString();
-  await collection("payments").updateOne(
-    { _id: payment._id },
+  // Conditional claim: only an unpaid payment can transition to Paid.
+  const claim = await collection("payments").updateOne(
+    { _id: payment._id, status: { $ne: "Paid" } },
     { $set: { status: "Paid", paidAt: now, updatedAt: now } }
   );
+  if (!claim.modifiedCount) {
+    const fresh = await collection("payments").findOne({ _id: payment._id });
+    if (fresh && fresh.status === "Paid") return { ok: true, appointment };
+    return { ok: false, message: "Payment could not be completed. Please try again." };
+  }
   await appointments.updateOne(
     { _id: appointment._id },
     { $set: { status: "Confirmed", paymentStatus: "Paid", updatedAt: now } }
@@ -60,7 +80,7 @@ async function markPaid(payment) {
 async function markFailed(payment, status) {
   const now = new Date().toISOString();
   await collection("payments").updateOne(
-    { _id: payment._id },
+    { _id: payment._id, status: { $ne: "Paid" } },
     { $set: { status, updatedAt: now } }
   );
   // Appointment stays Pending/Unpaid so the patient can retry payment.
@@ -81,10 +101,26 @@ router.post("/init", verifyToken, requireRole("patient"), async (req, res, next)
     if (appointment.paymentStatus === "Paid") {
       return res.status(400).json({ success: false, message: "This appointment is already paid." });
     }
-    if (appointment.status === "Cancelled") {
-      return res.status(400).json({ success: false, message: "Cancelled appointments cannot be paid." });
+    if (!["Pending", "Confirmed"].includes(appointment.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `This appointment is ${appointment.status} and cannot be paid.`,
+      });
     }
 
+    if (!sslConfigured()) {
+      const existing = await collection("payments").findOne({
+        appointmentId: appointment._id, status: "Unpaid", gateway: "demo",
+      });
+      if (existing) {
+        return res.json({
+          success: true, demo: true, gateway: "demo",
+          message: "Demo payment already started for this appointment.",
+          transactionId: existing.transactionId, amount: existing.amount,
+          currency: "BDT", confirmEndpoint: "/api/payments/demo/confirm",
+        });
+      }
+    }
     const transactionId = `CS-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
     const payment = {
       _id: newId(),
@@ -177,6 +213,12 @@ router.post("/demo/confirm", verifyToken, requireRole("patient"), async (req, re
     if (payment.patientId !== req.user._id) {
       return res.status(403).json({ success: false, message: "Forbidden: this is not your payment." });
     }
+    if (sslConfigured()) {
+      return res.status(400).json({
+        success: false,
+        message: "SSLCommerz is configured, so demo payment confirmation is disabled.",
+      });
+    }
     if (payment.gateway !== "demo") {
       return res.status(400).json({
         success: false,
@@ -200,6 +242,30 @@ router.post("/demo/confirm", verifyToken, requireRole("patient"), async (req, re
   }
 });
 
+async function validateWithSslCommerz(valId, payment) {
+  try {
+    const params = new URLSearchParams({
+      val_id: valId,
+      store_id: process.env.SSLCOMMERZ_STORE_ID,
+      store_passwd: process.env.SSLCOMMERZ_STORE_PASSWORD,
+      format: "json",
+    });
+    const valRes = await fetch(`${sslBaseUrl()}/validator/api/validationserverAPI.php?${params}`, {
+      signal: AbortSignal.timeout(15000),
+    });
+    const valData = await valRes.json().catch(() => ({}));
+    return (
+      ["VALID", "VALIDATED"].includes(valData.status) &&
+      String(valData.tran_id) === String(payment.transactionId) &&
+      Math.abs(Number(valData.amount) - Number(payment.amount)) < 0.01 &&
+      String(valData.currency || "BDT").toUpperCase() === "BDT"
+    );
+  } catch (err) {
+    console.error("[sslcommerz] validation error:", err.message);
+    return false;
+  }
+}
+
 // SSLCommerz callbacks (POST form data with tran_id), redirect to client pages.
 async function handleCallback(req, res, outcome) {
   const tranId = (req.body && (req.body.tran_id || req.body.transactionId)) || req.query.tran_id;
@@ -210,20 +276,20 @@ async function handleCallback(req, res, outcome) {
     if (!payment) return res.redirect(`${redirectBase}?error=payment_not_found`);
 
     if (outcome === "success") {
-      // When keys exist, verify with SSLCommerz validation API before trusting the callback.
-      if (sslConfigured() && req.body && req.body.val_id) {
-        const params = new URLSearchParams({
-          val_id: req.body.val_id,
-          store_id: process.env.SSLCOMMERZ_STORE_ID,
-          store_passwd: process.env.SSLCOMMERZ_STORE_PASSWORD,
-          format: "json",
-        });
-        const valRes = await fetch(`${sslBaseUrl()}/validator/api/validationserverAPI.php?${params}`);
-        const valData = await valRes.json().catch(() => ({}));
-        if (!["VALID", "VALIDATED"].includes(valData.status)) {
-          await markFailed(payment, "Failed");
-          return res.redirect(`${clientUrl()}/payment/fail?tran_id=${tranId}&error=validation_failed`);
-        }
+      // Demo payments confirm only through the authenticated demo endpoint,
+      // never through a bare callback URL anyone could guess/share.
+      if (payment.gateway === "demo") {
+        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${tranId}&error=demo_requires_checkout`);
+      }
+      // Real gateway: never trust the callback alone. Require val_id and
+      // verify status, transaction id and amount with SSLCommerz.
+      if (!sslConfigured() || !(req.body && req.body.val_id)) {
+        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${tranId}&error=validation_missing`);
+      }
+      const valid = await validateWithSslCommerz(req.body.val_id, payment);
+      if (!valid) {
+        await markFailed(payment, "Failed");
+        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${tranId}&error=validation_failed`);
       }
       const result = await markPaid(payment);
       if (!result.ok) {
@@ -246,8 +312,26 @@ router.post("/fail", (req, res) => handleCallback(req, res, "fail"));
 router.get("/fail", (req, res) => handleCallback(req, res, "fail"));
 router.post("/cancel", (req, res) => handleCallback(req, res, "cancel"));
 router.get("/cancel", (req, res) => handleCallback(req, res, "cancel"));
-// IPN: acknowledge; the success callback + validation already update records.
-router.post("/ipn", (req, res) => res.json({ success: true, message: "IPN received." }));
+// IPN: server-to-server notification. Process it for real (validated the
+// same way as the success callback) so a payment still confirms even if
+// the patient's browser never returns to the success URL.
+router.post("/ipn", async (req, res) => {
+  try {
+    const tranId = req.body && (req.body.tran_id || req.body.transactionId);
+    if (!tranId || !sslConfigured()) return res.json({ success: true, message: "IPN received." });
+    const payment = await collection("payments").findOne({ transactionId: tranId });
+    if (!payment || payment.gateway === "demo" || payment.status === "Paid") {
+      return res.json({ success: true, message: "IPN received." });
+    }
+    if (req.body.val_id && (await validateWithSslCommerz(req.body.val_id, payment))) {
+      await markPaid(payment);
+    }
+    return res.json({ success: true, message: "IPN processed." });
+  } catch (err) {
+    console.error("[payments] IPN error:", err.message);
+    return res.json({ success: true, message: "IPN received." });
+  }
+});
 
 // GET /api/payments/my (patient payment history)
 router.get("/my", verifyToken, requireRole("patient"), async (req, res, next) => {

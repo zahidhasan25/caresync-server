@@ -233,6 +233,57 @@ async function main() {
     check("operator edits own slot fee", editSlot.data.data.fee === 1300);
     const deleteBooked = await req("DELETE", `/api/slots/${slotId}`, { token: doctorToken });
     check("slot with appointment history cannot be deleted (409)", deleteBooked.status === 409);
+
+    // --- Audit regressions (StudioSpace lessons) ---
+    const pastSlot = await req("POST", "/api/slots", {
+      token: doctorToken,
+      body: { date: dateOffset(-1), startTime: "09:00", endTime: "09:30", fee: 900, mode: "Online" },
+    });
+    check("past slot creation rejected (400)", pastSlot.status === 400);
+
+    const auditSlot = await req("POST", "/api/slots", {
+      token: doctorToken,
+      body: { date: dateOffset(6), startTime: "08:00", endTime: "08:30", fee: 900, mode: "Online" },
+    });
+    check("audit slot created", auditSlot.status === 201, JSON.stringify(auditSlot.data));
+    const auditBooking = await req("POST", "/api/appointments", {
+      token: patientToken, body: { slotId: auditSlot.data.data._id, symptoms: "Audit check" },
+    });
+    check("audit booking pending/unpaid", auditBooking.status === 201 && auditBooking.data.data.paymentStatus === "Unpaid");
+    const unpaidConfirm = await req("PATCH", `/api/appointments/${auditBooking.data.data._id}/status`, {
+      token: doctorToken, body: { status: "Confirmed" },
+    });
+    check("operator cannot confirm unpaid booking (400)", unpaidConfirm.status === 400);
+    const pendingRx = await req("PATCH", `/api/appointments/${auditBooking.data.data._id}/prescription`, {
+      token: doctorToken, body: { prescription: "Should not save" },
+    });
+    check("prescription on pending booking rejected (400)", pendingRx.status === 400);
+
+    const auditPay = await req("POST", "/api/payments/init", {
+      token: patientToken, body: { appointmentId: auditBooking.data.data._id },
+    });
+    const forged = await fetch(`${BASE}/api/payments/success?tran_id=${auditPay.data.transactionId}`, { redirect: "manual" });
+    const historyAfterForge = await req("GET", "/api/payments/my", { token: patientToken });
+    const forgedPayment = historyAfterForge.data.data.find((x) => x.transactionId === auditPay.data.transactionId);
+    check("forged success callback does not mark demo payment Paid",
+      [301, 302, 303, 307, 308].includes(forged.status) && forgedPayment && forgedPayment.status !== "Paid");
+
+    const publicSlots = await req("GET", `/api/slots/doctor/${doctorId}`);
+    const dhakaToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dhaka" }).format(new Date());
+    check("public slots are never in the past",
+      publicSlots.data.data.every((x) => x.date >= dhakaToday));
+
+    const bearerWins = await fetch(`${BASE}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${patientToken}`, Cookie: `token=${adminToken}` },
+    }).then((r) => r.json());
+    check("Bearer token wins over stale cookie", bearerWins.user && bearerWins.user.role === "patient");
+
+    const adminMe = await req("GET", "/api/auth/me", { token: adminToken });
+    const selfDemote = await req("PATCH", `/api/admin/users/${adminMe.data.user._id}/role`, {
+      token: adminToken, body: { role: "patient" },
+    });
+    check("admin cannot demote self (400)", selfDemote.status === 400);
+
   } finally {
     server.kill();
   }

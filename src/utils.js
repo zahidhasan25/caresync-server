@@ -41,11 +41,22 @@ function isValidDateString(date) {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(date || ""));
 }
 
-// Date string (YYYY-MM-DD) offset from today, for seed slots.
+// Today in Asia/Dhaka as YYYY-MM-DD. Servers (Vercel) run in UTC, so using
+// toISOString() would give yesterday's date during BD early morning and
+// seed/show already-past slots.
+function todayDhaka() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dhaka" }).format(new Date());
+}
+
+// Date string (YYYY-MM-DD) offset from today (Dhaka), for seed slots.
 function dateOffset(days) {
-  const d = new Date();
-  d.setDate(d.getDate() + days);
+  const d = new Date(`${todayDhaka()}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().slice(0, 10);
+}
+
+function isPastDate(date) {
+  return isValidDateString(date) && date < todayDhaka();
 }
 
 function escapeRegex(text) {
@@ -59,6 +70,8 @@ module.exports = {
   timeToMinutes,
   timesOverlap,
   isValidDateString,
+  todayDhaka,
   dateOffset,
+  isPastDate,
   escapeRegex,
 };

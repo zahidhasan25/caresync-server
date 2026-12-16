@@ -41,9 +41,12 @@ function clearAuthCookie(res) {
 }
 
 function extractToken(req) {
-  if (req.cookies && req.cookies.token) return req.cookies.token;
+  // Bearer first: it is the token the client most recently received at
+  // login. A stale cookie from a previous account must not shadow it
+  // (third-party-cookie lesson from the previous assignment).
   const header = req.headers.authorization || "";
-  if (header.startsWith("Bearer ")) return header.slice(7);
+  if (header.startsWith("Bearer ") && header.slice(7)) return header.slice(7);
+  if (req.cookies && req.cookies.token) return req.cookies.token;
   return null;
 }
 

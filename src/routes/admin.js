@@ -118,6 +118,12 @@ router.patch("/users/:id/role", async (req, res, next) => {
     const users = collection("users");
     const user = await users.findOne({ _id: req.params.id });
     if (!user) return res.status(404).json({ success: false, message: "User not found." });
+    if (user._id === req.user._id && role !== user.role) {
+      return res.status(400).json({ success: false, message: "You cannot change your own role." });
+    }
+    if (user.role === "admin" && role !== "admin") {
+      return res.status(400).json({ success: false, message: "Admin accounts cannot be demoted." });
+    }
     await users.updateOne({ _id: user._id }, { $set: { role, updatedAt: new Date().toISOString() } });
 
     // Promoting to operator creates a pending doctor profile if none exists.

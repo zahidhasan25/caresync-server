@@ -42,7 +42,7 @@ function ruleBasedTriage(message) {
 }
 
 async function geminiTriage(message) {
-  const model = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_API_KEY}`;
   const departments = TRIAGE_RULES.map((r) => r.department).join(", ");
   const prompt =
@@ -55,6 +55,7 @@ async function geminiTriage(message) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+    signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) throw new Error(`Gemini API returned ${res.status}`);
   const data = await res.json();
@@ -63,6 +64,7 @@ async function geminiTriage(message) {
   if (!jsonMatch) throw new Error("Gemini response was not JSON");
   const parsed = JSON.parse(jsonMatch[0]);
   const validDepartments = TRIAGE_RULES.map((r) => r.department);
+  if (!String(parsed.reply || "").trim()) throw new Error("Gemini reply was empty");
   return {
     reply: String(parsed.reply || "").trim(),
     department: validDepartments.includes(parsed.department) ? parsed.department : "General Medicine",
@@ -80,19 +82,20 @@ router.post("/health-assistant", optionalAuth, async (req, res, next) => {
       });
     }
 
+    const messageText = String(message).slice(0, 2000);
     let result;
     let source;
     if (process.env.GEMINI_API_KEY) {
       try {
-        result = await geminiTriage(String(message));
+        result = await geminiTriage(messageText);
         source = "gemini";
       } catch (err) {
         console.error("[ai] Gemini failed, using rule-based fallback:", err.message);
-        result = ruleBasedTriage(message);
+        result = ruleBasedTriage(messageText);
         source = "rule-based-fallback";
       }
     } else {
-      result = ruleBasedTriage(message);
+      result = ruleBasedTriage(messageText);
       source = "rule-based";
     }
 

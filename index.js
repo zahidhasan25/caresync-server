@@ -19,6 +19,7 @@ const aiRoutes = require("./src/routes/ai");
 const extrasRoutes = require("./src/routes/extras");
 
 const app = express();
+app.set("trust proxy", 1); // correct req.protocol/IP behind Vercel
 
 // Connect + seed once; every request waits for this on serverless cold starts.
 let initPromise = null;
@@ -27,24 +28,42 @@ function init() {
     initPromise = (async () => {
       await connect();
       await seed();
-    })();
+    })().catch((err) => {
+      initPromise = null; // allow retry on the next request / cold start
+      throw err;
+    });
   }
   return initPromise;
 }
 
+if (process.env.NODE_ENV === "production") {
+  if (!process.env.JWT_SECRET || process.env.JWT_SECRET.includes("change")) {
+    console.error("[server] *** WARNING: JWT_SECRET is missing/default in production - set a long random secret in the hosting dashboard. ***");
+  }
+  if (!process.env.CLIENT_URL || process.env.CLIENT_URL.includes("localhost")) {
+    console.error("[server] *** WARNING: CLIENT_URL is missing/localhost in production - CORS, Google login and payment redirects will point to the wrong place. ***");
+  }
+  if (!process.env.SERVER_URL) {
+    console.error("[server] *** WARNING: SERVER_URL not set in production - Google/payment callback URLs will be guessed from the request host. Set it to the live server URL. ***");
+  }
+}
+
 const allowedOrigins = [
   process.env.CLIENT_URL,
+  ...(process.env.CLIENT_URLS || "").split(","),
   "http://localhost:3000",
   "http://127.0.0.1:3000",
-].filter(Boolean);
+]
+  .map((o) => (o || "").trim().replace(/\/+$/, ""))
+  .filter(Boolean);
 
 app.use(
   cors({
     origin(origin, callback) {
-      // Allow non-browser clients (no Origin) and configured/local origins.
-      let isVercel = false;
-      try { isVercel = Boolean(origin) && /\.vercel\.app$/.test(new URL(origin).hostname); } catch { isVercel = false; }
-      if (!origin || allowedOrigins.includes(origin) || isVercel) {
+      // Exact origins only (CLIENT_URL / CLIENT_URLS / localhost). A
+      // wildcard like *.vercel.app would let any Vercel site read
+      // credentialed responses with the victim's cookie.
+      if (!origin || allowedOrigins.includes(origin.replace(/\/+$/, ""))) {
         return callback(null, true);
       }
       return callback(new Error(`CORS blocked for origin: ${origin}`));
@@ -52,7 +71,26 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json());
+// Small in-memory rate limit for abuse-prone endpoints (per instance).
+const rateBuckets = new Map();
+function rateLimit(windowMs, max) {
+  return (req, res, next) => {
+    const key = `${req.ip}:${req.baseUrl}${req.path}`;
+    const now = Date.now();
+    const bucket = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+    if (bucket.length >= max) {
+      return res.status(429).json({ success: false, message: "Too many requests. Please wait a little and try again." });
+    }
+    bucket.push(now);
+    rateBuckets.set(key, bucket);
+    next();
+  };
+}
+app.use("/api/auth/login", rateLimit(15 * 60 * 1000, 30));
+app.use("/api/auth/register", rateLimit(15 * 60 * 1000, 30));
+app.use("/api/ai", rateLimit(60 * 1000, 30));
+app.use("/api/contact", rateLimit(60 * 1000, 20));
+app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true })); // SSLCommerz callbacks post form data
 app.use(cookieParser());
 app.use(async (req, res, next) => {

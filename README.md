@@ -70,3 +70,24 @@ Google OAuth redirect URI to register: `<SERVER_URL>/api/auth/google/callback`.
 ## Deployment
 
 Deployed on Vercel as a serverless Express app (`api/index.js` + `vercel.json`). Set all environment variables in the Vercel project settings, set `NODE_ENV=production`, and point `CLIENT_URL` / `SERVER_URL` to the live domains. The same code also runs on Render with `npm start`.
+
+## Deployment Checklist (read before going live)
+
+- `MONGODB_URI` **must** be set in production. Without it the server runs
+  in-memory and data is lost between serverless instances (a loud warning
+  is logged). Remove any `< >` brackets around the Atlas password and add
+  `0.0.0.0/0` (or the host IPs) in Atlas Network Access.
+- `CLIENT_URL` must be the exact live client origin (no trailing slash);
+  CORS only allows `CLIENT_URL`, optional comma-separated `CLIENT_URLS`
+  (preview domains) and localhost. `SERVER_URL` must be the live server
+  origin so Google and SSLCommerz callback URLs are correct.
+- `JWT_SECRET` must be a long random value in production.
+- Google OAuth: register **both** redirect URIs in Google Cloud Console:
+  `http://localhost:5000/api/auth/google/callback` (local) and
+  `<SERVER_URL>/api/auth/google/callback` (live).
+- SSLCommerz callbacks are server URLs (`<SERVER_URL>/api/payments/success`
+  etc.), so sandbox payment cannot complete against a localhost server
+  from SSLCommerz's side — test real sandbox payment after deployment.
+  Locally, the labelled demo checkout covers the full flow.
+- Seeded slots cover the next 7 days and are automatically topped up on
+  server start, so booking keeps working weeks after the first seed.

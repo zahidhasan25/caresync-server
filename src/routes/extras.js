@@ -15,7 +15,7 @@ router.get("/wishlist", verifyToken, requireRole("patient"), async (req, res, ne
     const data = [];
     for (const item of saved) {
       const doctor = await doctors.findOne({ _id: item.doctorId });
-      if (doctor) data.push({ ...item, doctor });
+      if (doctor && doctor.status === "approved") data.push({ ...item, doctor });
     }
     res.json({ success: true, data });
   } catch (err) {
@@ -79,8 +79,8 @@ router.post("/contact", optionalAuth, async (req, res, next) => {
       _id: newId(),
       name: String(name).trim(),
       email: String(email).toLowerCase(),
-      subject: String(subject).trim(),
-      message: String(message).trim(),
+      subject: String(subject).trim().slice(0, 200),
+      message: String(message).trim().slice(0, 3000),
       userId: req.user ? req.user._id : null,
       status: "open",
       createdAt: new Date().toISOString(),
@@ -97,15 +97,27 @@ router.post("/contact", optionalAuth, async (req, res, next) => {
 });
 
 // --- Profile ---
-// GET /api/users/me
-router.get("/users/me", verifyToken, (req, res) => {
-  res.json({ success: true, user: req.user });
+// GET /api/users/me (includes the operator's own doctor profile, even
+// while pending approval - the public doctors list only shows approved)
+router.get("/users/me", verifyToken, async (req, res, next) => {
+  try {
+    let doctor = null;
+    if (req.user.role === "operator") {
+      doctor = await collection("doctors").findOne({ userId: req.user._id });
+    }
+    res.json({ success: true, user: req.user, doctor });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // PATCH /api/users/me { name?, phone?, bio?, image?, ...doctor fields for operators }
 router.patch("/users/me", verifyToken, async (req, res, next) => {
   try {
     const body = req.body || {};
+    if (body.name !== undefined && !String(body.name).trim()) {
+      return res.status(400).json({ success: false, message: "Name cannot be empty." });
+    }
     const updates = { updatedAt: new Date().toISOString() };
     for (const field of ["name", "phone", "bio", "image"]) {
       if (body[field] !== undefined) updates[field] = body[field];
@@ -122,10 +134,11 @@ router.patch("/users/me", verifyToken, async (req, res, next) => {
       if (doctor) {
         const doctorUpdates = { updatedAt: updates.updatedAt };
         for (const field of ["specialty", "clinic", "location", "department", "degree", "bio", "image", "name"]) {
-          if (body[field] !== undefined) doctorUpdates[field] = body[field];
+          // Never blank out an existing doctor profile field with "".
+          if (body[field] !== undefined && String(body[field]).trim() !== "") doctorUpdates[field] = body[field];
         }
-        if (body.fee !== undefined) doctorUpdates.fee = Number(body.fee);
-        if (body.experienceYears !== undefined) doctorUpdates.experienceYears = Number(body.experienceYears);
+        if (body.fee !== undefined && Number.isFinite(Number(body.fee)) && Number(body.fee) >= 0) doctorUpdates.fee = Number(body.fee);
+        if (body.experienceYears !== undefined && Number.isFinite(Number(body.experienceYears)) && Number(body.experienceYears) >= 0) doctorUpdates.experienceYears = Number(body.experienceYears);
         await doctors.updateOne({ _id: doctor._id }, { $set: doctorUpdates });
         doctor = { ...doctor, ...doctorUpdates };
       }

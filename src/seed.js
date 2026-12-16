@@ -30,11 +30,51 @@ const DOCTORS = [
   { name: "Dr. Rashedul Alam", department: "General Medicine", specialty: "General Physician", clinic: "Barishal Sher-e-Bangla Medical College Hospital", location: "Barishal", fee: 500, rating: 4.5, reviews: 98, experienceYears: 6, degree: "MBBS, CCD (Diabetes)", verified: false, status: "pending", image: "https://i.pravatar.cc/300?img=68", bio: "Fever, gastric problems, diabetes follow-up and telemedicine consultations. Application awaiting admin verification." },
 ];
 
+const SLOT_TIMES = [
+  ["10:00", "10:30"], ["11:00", "11:30"], ["12:00", "12:30"],
+  ["16:00", "16:30"], ["17:00", "17:30"], ["19:00", "19:30"],
+];
+
+// Slot-expiry guard: seeded slots only cover 7 days. If the examiner opens
+// the site later, every slot would be in the past and booking would break.
+// On every start, top up missing slots for the next 7 days (idempotent:
+// existing doctor/date/startTime combos are skipped, unique index backs it).
+async function topUpSlots() {
+  const doctors = await collection("doctors").find({ status: "approved" });
+  if (!doctors.length) return 0;
+  const existing = await collection("slots").find({ date: { $gte: dateOffset(0) } });
+  const have = new Set(existing.map((s) => `${s.doctorId}|${s.date}|${s.startTime}`));
+  const now = new Date().toISOString();
+  const missing = [];
+  for (const doctor of doctors) {
+    for (let day = 1; day <= 7; day++) {
+      const date = dateOffset(day);
+      const picks = [SLOT_TIMES[(day + doctor.name.length) % SLOT_TIMES.length], SLOT_TIMES[(day + 3) % SLOT_TIMES.length]];
+      for (const [startTime, endTime] of picks) {
+        if (have.has(`${doctor._id}|${date}|${startTime}`)) continue;
+        missing.push({
+          _id: newId(), doctorId: doctor._id, userId: doctor.userId || null,
+          doctorName: doctor.name, clinic: doctor.clinic, department: doctor.department,
+          date, startTime, endTime, fee: doctor.fee,
+          mode: startTime >= "16:00" ? "Online" : "In-Person",
+          status: "available", createdAt: now,
+        });
+      }
+    }
+  }
+  if (missing.length) {
+    await collection("slots").insertMany(missing);
+    console.log(`[seed] Topped up ${missing.length} upcoming slots (next 7 days)`);
+  }
+  return missing.length;
+}
+
 async function seed() {
   const users = collection("users");
   const existing = await users.countDocuments();
   if (existing > 0) {
     console.log("[seed] Data already exists, skipping seed");
+    await topUpSlots();
     return;
   }
   const now = new Date().toISOString();
@@ -72,10 +112,7 @@ async function seed() {
   const approvedDoctors = doctorDocs.filter((d) => d.status === "approved");
 
   // --- Upcoming consultation slots (next 7 days, relative to seed date) ---
-  const slotTimes = [
-    ["10:00", "10:30"], ["11:00", "11:30"], ["12:00", "12:30"],
-    ["16:00", "16:30"], ["17:00", "17:30"], ["19:00", "19:30"],
-  ];
+  const slotTimes = SLOT_TIMES;
   const slots = [];
   for (const doctor of approvedDoctors) {
     for (let day = 1; day <= 7; day++) {
@@ -132,4 +169,4 @@ async function seed() {
   );
 }
 
-module.exports = { seed, DEPARTMENTS };
+module.exports = { seed, topUpSlots, DEPARTMENTS };

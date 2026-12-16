@@ -29,8 +29,9 @@ router.get("/", async (req, res, next) => {
     if (location) filter.location = { $regex: escapeRegex(location), $options: "i" };
     if (minFee !== undefined || maxFee !== undefined) {
       filter.fee = {};
-      if (minFee !== undefined && minFee !== "") filter.fee.$gte = Number(minFee);
-      if (maxFee !== undefined && maxFee !== "") filter.fee.$lte = Number(maxFee);
+      if (minFee !== undefined && minFee !== "" && Number.isFinite(Number(minFee))) filter.fee.$gte = Number(minFee);
+      if (maxFee !== undefined && maxFee !== "" && Number.isFinite(Number(maxFee))) filter.fee.$lte = Number(maxFee);
+      if (!Object.keys(filter.fee).length) delete filter.fee;
     }
     if (search) {
       const rx = { $regex: escapeRegex(search), $options: "i" };

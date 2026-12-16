@@ -3,7 +3,7 @@
 // never trusted from the request body.
 const express = require("express");
 const { collection, newId } = require("../db");
-const { timesOverlap, timeToMinutes, isValidDateString } = require("../utils");
+const { timesOverlap, timeToMinutes, isValidDateString, isPastDate, todayDhaka } = require("../utils");
 const { verifyToken, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
@@ -27,14 +27,15 @@ async function findOverlap(doctorId, date, startTime, endTime, excludeSlotId = n
 function validateSlotInput(body) {
   const { date, startTime, endTime, fee, mode } = body || {};
   if (!isValidDateString(date)) return "A valid date (YYYY-MM-DD) is required.";
+  if (isPastDate(date)) return "Slot date cannot be in the past.";
   if (timeToMinutes(startTime) === null || timeToMinutes(endTime) === null) {
     return "Valid startTime and endTime (HH:MM) are required.";
   }
   if (timeToMinutes(endTime) <= timeToMinutes(startTime)) {
     return "End time must be after start time.";
   }
-  if (fee !== undefined && (Number.isNaN(Number(fee)) || Number(fee) < 0)) {
-    return "Fee must be a valid amount in BDT.";
+  if (fee !== undefined && (Number.isNaN(Number(fee)) || Number(fee) <= 0)) {
+    return "Fee must be a positive amount in BDT.";
   }
   if (mode && !["In-Person", "Online"].includes(mode)) {
     return "Mode must be In-Person or Online.";
@@ -45,8 +46,12 @@ function validateSlotInput(body) {
 // GET /api/slots/doctor/:doctorId?date=YYYY-MM-DD (public)
 router.get("/doctor/:doctorId", async (req, res, next) => {
   try {
-    const filter = { doctorId: req.params.doctorId };
-    if (req.query.date) filter.date = req.query.date;
+    // Public listing never shows past slots (examiner must see bookable ones).
+    const filter = { doctorId: req.params.doctorId, date: { $gte: todayDhaka() } };
+    if (req.query.date) {
+      if (isPastDate(req.query.date)) return res.json({ success: true, data: [] });
+      filter.date = req.query.date;
+    }
     const data = await collection("slots").find(filter, { sort: { date: 1, startTime: 1 } });
     res.json({ success: true, data });
   } catch (err) {
