@@ -1,0 +1,144 @@
+// Extras: wishlist / saved specialists, contact support tickets, profile update.
+const express = require("express");
+const { collection, newId } = require("../db");
+const { publicUser } = require("../utils");
+const { verifyToken, requireRole, optionalAuth } = require("../middleware/auth");
+
+const router = express.Router();
+
+// --- Wishlist (patient) ---
+// GET /api/wishlist
+router.get("/wishlist", verifyToken, requireRole("patient"), async (req, res, next) => {
+  try {
+    const saved = await collection("wishlist").find({ patientId: req.user._id }, { sort: { createdAt: -1 } });
+    const doctors = collection("doctors");
+    const data = [];
+    for (const item of saved) {
+      const doctor = await doctors.findOne({ _id: item.doctorId });
+      if (doctor) data.push({ ...item, doctor });
+    }
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/wishlist { doctorId }
+router.post("/wishlist", verifyToken, requireRole("patient"), async (req, res, next) => {
+  try {
+    const { doctorId } = req.body || {};
+    if (!doctorId) return res.status(400).json({ success: false, message: "doctorId is required." });
+    const doctor = await collection("doctors").findOne({ _id: doctorId });
+    if (!doctor || doctor.status !== "approved") {
+      return res.status(404).json({ success: false, message: "Doctor not found." });
+    }
+    const wishlist = collection("wishlist");
+    const existing = await wishlist.findOne({ patientId: req.user._id, doctorId });
+    if (existing) {
+      return res.json({ success: true, message: "Specialist is already in your saved list.", data: existing });
+    }
+    const item = {
+      _id: newId(), patientId: req.user._id, doctorId,
+      createdAt: new Date().toISOString(),
+    };
+    await wishlist.insertOne(item);
+    res.status(201).json({ success: true, message: "Specialist saved to your wishlist.", data: item });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/wishlist/:doctorId
+router.delete("/wishlist/:doctorId", verifyToken, requireRole("patient"), async (req, res, next) => {
+  try {
+    const wishlist = collection("wishlist");
+    const existing = await wishlist.findOne({ patientId: req.user._id, doctorId: req.params.doctorId });
+    if (!existing) return res.status(404).json({ success: false, message: "Saved specialist not found." });
+    await wishlist.deleteOne({ _id: existing._id });
+    res.json({ success: true, message: "Removed from your saved specialists." });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Contact / support ticket ---
+// POST /api/contact { name, email, subject, message }
+router.post("/contact", optionalAuth, async (req, res, next) => {
+  try {
+    const { name, email, subject, message } = req.body || {};
+    if (!name || !email || !subject || !message) {
+      return res.status(400).json({
+        success: false,
+        message: "Name, email, subject and message are all required.",
+      });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ success: false, message: "Please provide a valid email address." });
+    }
+    const ticket = {
+      _id: newId(),
+      name: String(name).trim(),
+      email: String(email).toLowerCase(),
+      subject: String(subject).trim(),
+      message: String(message).trim(),
+      userId: req.user ? req.user._id : null,
+      status: "open",
+      createdAt: new Date().toISOString(),
+    };
+    await collection("tickets").insertOne(ticket);
+    res.status(201).json({
+      success: true,
+      message: "Support ticket submitted. Our team will reply by email soon.",
+      data: { ticketId: ticket._id, status: ticket.status },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Profile ---
+// GET /api/users/me
+router.get("/users/me", verifyToken, (req, res) => {
+  res.json({ success: true, user: req.user });
+});
+
+// PATCH /api/users/me { name?, phone?, bio?, image?, ...doctor fields for operators }
+router.patch("/users/me", verifyToken, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const updates = { updatedAt: new Date().toISOString() };
+    for (const field of ["name", "phone", "bio", "image"]) {
+      if (body[field] !== undefined) updates[field] = body[field];
+    }
+    const users = collection("users");
+    await users.updateOne({ _id: req.user._id }, { $set: updates });
+    const updatedUser = await users.findOne({ _id: req.user._id });
+
+    // Operators can also update their public doctor profile fields.
+    let doctor = null;
+    if (req.user.role === "operator") {
+      const doctors = collection("doctors");
+      doctor = await doctors.findOne({ userId: req.user._id });
+      if (doctor) {
+        const doctorUpdates = { updatedAt: updates.updatedAt };
+        for (const field of ["specialty", "clinic", "location", "department", "degree", "bio", "image", "name"]) {
+          if (body[field] !== undefined) doctorUpdates[field] = body[field];
+        }
+        if (body.fee !== undefined) doctorUpdates.fee = Number(body.fee);
+        if (body.experienceYears !== undefined) doctorUpdates.experienceYears = Number(body.experienceYears);
+        await doctors.updateOne({ _id: doctor._id }, { $set: doctorUpdates });
+        doctor = { ...doctor, ...doctorUpdates };
+      }
+    }
+    res.json({
+      success: true,
+      message: "Profile updated successfully.",
+      user: publicUser(updatedUser),
+      doctor,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+module.exports = router;
