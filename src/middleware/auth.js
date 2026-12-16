@@ -1,0 +1,113 @@
+// Challenge 3: role-based token middleware.
+// Verifies the JWT (httpOnly cookie OR Authorization: Bearer header),
+// loads the current user, and rejects with 401 (not logged in) /
+// 403 (logged in but wrong role or suspended).
+const jwt = require("jsonwebtoken");
+const { collection } = require("../db");
+const { publicUser } = require("../utils");
+
+function jwtSecret() {
+  return process.env.JWT_SECRET || "caresync-dev-secret-change-me";
+}
+
+function signToken(user) {
+  return jwt.sign(
+    { sub: user._id, email: user.email, role: user.role, name: user.name },
+    jwtSecret(),
+    { expiresIn: process.env.JWT_EXPIRES_IN || "7d" }
+  );
+}
+
+function cookieOptions() {
+  const production = process.env.NODE_ENV === "production";
+  return {
+    httpOnly: true,
+    // Cross-site client/server in production needs SameSite=None + Secure;
+    // locally Lax works over http://localhost.
+    sameSite: production ? "none" : "lax",
+    secure: production,
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+    path: "/",
+  };
+}
+
+function setAuthCookie(res, token) {
+  res.cookie("token", token, cookieOptions());
+}
+
+function clearAuthCookie(res) {
+  const { maxAge, ...opts } = cookieOptions();
+  res.clearCookie("token", opts);
+}
+
+function extractToken(req) {
+  if (req.cookies && req.cookies.token) return req.cookies.token;
+  const header = req.headers.authorization || "";
+  if (header.startsWith("Bearer ")) return header.slice(7);
+  return null;
+}
+
+async function verifyToken(req, res, next) {
+  try {
+    const token = extractToken(req);
+    if (!token) {
+      return res.status(401).json({ success: false, message: "Unauthorized: please log in first." });
+    }
+    let payload;
+    try {
+      payload = jwt.verify(token, jwtSecret());
+    } catch {
+      return res.status(401).json({ success: false, message: "Unauthorized: invalid or expired token." });
+    }
+    const user = await collection("users").findOne({ _id: payload.sub });
+    if (!user) {
+      return res.status(401).json({ success: false, message: "Unauthorized: account no longer exists." });
+    }
+    if (user.status === "suspended") {
+      return res.status(403).json({ success: false, message: "Forbidden: this account has been suspended by the admin." });
+    }
+    req.user = publicUser(user);
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Optional auth: attaches req.user when a valid token exists, never blocks.
+async function optionalAuth(req, res, next) {
+  try {
+    const token = extractToken(req);
+    if (token) {
+      const payload = jwt.verify(token, jwtSecret());
+      const user = await collection("users").findOne({ _id: payload.sub });
+      if (user && user.status !== "suspended") req.user = publicUser(user);
+    }
+  } catch {
+    // ignore invalid tokens on public routes
+  }
+  next();
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({ success: false, message: "Unauthorized: please log in first." });
+    }
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message: `Forbidden: this action requires role ${roles.join(" or ")}.`,
+      });
+    }
+    next();
+  };
+}
+
+module.exports = {
+  signToken,
+  setAuthCookie,
+  clearAuthCookie,
+  verifyToken,
+  optionalAuth,
+  requireRole,
+};
