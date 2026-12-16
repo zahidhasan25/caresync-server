@@ -78,10 +78,13 @@ Deployed on Vercel as a serverless Express app (`api/index.js` + `vercel.json`).
   is logged). Remove any `< >` brackets around the Atlas password and add
   `0.0.0.0/0` (or the host IPs) in Atlas Network Access.
 - `CLIENT_URL` must be the exact live client origin (no trailing slash);
-  CORS only allows `CLIENT_URL`, optional comma-separated `CLIENT_URLS`
-  (preview domains) and localhost. `SERVER_URL` must be the live server
+  CORS only allows `CLIENT_URL` and optional comma-separated
+  `CLIENT_URLS` (preview domains); localhost origins are allowed only
+  outside production. `SERVER_URL` must be the live server
   origin so Google and SSLCommerz callback URLs are correct.
-- `JWT_SECRET` must be a long random value in production.
+- `JWT_SECRET` must be a long random value in production. If it is
+  missing/default, the server falls back to a random per-instance secret
+  (nobody can forge tokens, but sessions may reset on cold starts).
 - Google OAuth: register **both** redirect URIs in Google Cloud Console:
   `http://localhost:5000/api/auth/google/callback` (local) and
   `<SERVER_URL>/api/auth/google/callback` (live).

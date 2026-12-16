@@ -284,6 +284,85 @@ async function main() {
     });
     check("admin cannot demote self (400)", selfDemote.status === 400);
 
+    // --- Audit pass 2 regressions: adversarial inputs ---
+    const objLogin = await req("POST", "/api/auth/login", {
+      body: { email: "patient@caresync.com", password: { $gt: "" } },
+    });
+    check("object password rejected 400 (no 500)", objLogin.status === 400);
+
+    const deptInject = await req("GET", "/api/doctors?department[$ne]=Cardiology");
+    const allDoctors = await req("GET", "/api/doctors");
+    check("department operator injection ignored", deptInject.data.total === allDoctors.data.total);
+
+    const slotInject = await req("POST", "/api/appointments", {
+      token: patientToken, body: { slotId: { $gt: "" } },
+    });
+    check("slotId operator injection rejected 400", slotInject.status === 400);
+
+    const wishInject = await req("POST", "/api/wishlist", {
+      token: patientToken, body: { doctorId: { $gt: "" } },
+    });
+    check("wishlist doctorId injection rejected 400", wishInject.status === 400);
+
+    const payInject = await req("POST", "/api/payments/init", {
+      token: patientToken, body: { appointmentId: { $gt: "" } },
+    });
+    check("payment appointmentId injection rejected 400", payInject.status === 400);
+
+    const profileObj = await req("PATCH", "/api/users/me", {
+      token: patientToken, body: { name: { x: 1 }, role: "admin" },
+    });
+    const meAfterObj = await req("GET", "/api/auth/me", { token: patientToken });
+    check("profile object name rejected, role not escalated",
+      profileObj.status === 400 && meAfterObj.data.user.role === "patient" &&
+      typeof meAfterObj.data.user.name === "string");
+
+    const todayDhaka = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dhaka" }).format(new Date());
+    const pastTimeSlot = await req("POST", "/api/slots", {
+      token: doctorToken,
+      body: { date: todayDhaka, startTime: "00:01", endTime: "00:31", fee: 500, mode: "Online" },
+    });
+    check("today past-time slot rejected 400", pastTimeSlot.status === 400);
+
+    const badDateSlot = await req("POST", "/api/slots", {
+      token: doctorToken,
+      body: { date: "2027-02-30", startTime: "09:00", endTime: "09:30", fee: 500 },
+    });
+    check("impossible calendar date rejected 400", badDateSlot.status === 400);
+
+    const infFee = await req("POST", "/api/slots", {
+      token: doctorToken,
+      body: { date: dateOffset(20), startTime: "09:00", endTime: "09:30", fee: "Infinity" },
+    });
+    check("Infinity fee rejected 400", infFee.status === 400);
+
+    const editBooked = await req("PATCH", `/api/slots/${auditSlot.data.data._id}`, {
+      token: doctorToken, body: { fee: 1 },
+    });
+    check("editing a booked slot rejected 409", editBooked.status === 409);
+
+    const parallelRegs = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        req("POST", "/api/auth/register", {
+          body: { name: "Race", email: "race-smoke@test.com", password: "Abcdef" },
+        })
+      )
+    );
+    check("parallel register same email: one 201, rest 409",
+      parallelRegs.filter((r) => r.status === 201).length === 1 &&
+      parallelRegs.filter((r) => r.status === 409).length === 4);
+
+    const malformed = await fetch(`${BASE}/api/auth/login`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{bad",
+    });
+    const malformedBody = await malformed.json().catch(() => ({}));
+    check("malformed JSON gets generic 400 (no parser leak)",
+      malformed.status === 400 && malformedBody.message === "Invalid request data.");
+
+    const hugePage = await req("GET", "/api/doctors?page=99999999999999999999");
+    check("huge page clamped", hugePage.status === 200 && hugePage.data.page <= 10000);
+
+
   } finally {
     server.kill();
   }

@@ -4,7 +4,8 @@
 const express = require("express");
 const { collection, newId } = require("../db");
 const { verifyToken, requireRole } = require("../middleware/auth");
-const { isPastDate, timesOverlap } = require("../utils");
+const { isPastSlot, timesOverlap, makeMutex } = require("../utils");
+const bookingLock = makeMutex();
 
 const router = express.Router();
 
@@ -21,16 +22,17 @@ async function confirmedCollision(doctorId, date, startTime, excludeAppointmentI
 }
 
 // POST /api/appointments (patient) { slotId, symptoms? }
-router.post("/", verifyToken, requireRole("patient"), async (req, res, next) => {
+router.post("/", verifyToken, requireRole("patient"), (req, res, next) => bookingLock(() => bookAppointment(req, res, next)));
+async function bookAppointment(req, res, next) {
   try {
     const { slotId, symptoms } = req.body || {};
-    if (!slotId) {
+    if (typeof slotId !== "string" || !slotId) {
       return res.status(400).json({ success: false, message: "slotId is required to book an appointment." });
     }
     const slot = await collection("slots").findOne({ _id: slotId });
     if (!slot) return res.status(404).json({ success: false, message: "Slot not found." });
-    if (isPastDate(slot.date)) {
-      return res.status(400).json({ success: false, message: "This slot date has already passed. Please choose an upcoming slot." });
+    if (isPastSlot(slot.date, slot.startTime)) {
+      return res.status(400).json({ success: false, message: "This slot time has already passed. Please choose an upcoming slot." });
     }
 
     const doctor = await collection("doctors").findOne({ _id: slot.doctorId });
@@ -60,6 +62,7 @@ router.post("/", verifyToken, requireRole("patient"), async (req, res, next) => 
       patientEmail: req.user.email,
       doctorId: slot.doctorId,
       doctorName: slot.doctorName,
+      doctorRegNo: doctor.registrationNo || "",
       department: slot.department || doctor.department,
       slotId: slot._id,
       date: slot.date,
@@ -83,7 +86,7 @@ router.post("/", verifyToken, requireRole("patient"), async (req, res, next) => 
   } catch (err) {
     next(err);
   }
-});
+}
 
 // GET /api/appointments/my (patient)
 router.get("/my", verifyToken, requireRole("patient"), async (req, res, next) => {
@@ -244,7 +247,9 @@ router.patch("/:id/prescription", verifyToken, requireRole("operator"), async (r
 router.get("/", verifyToken, requireRole("admin"), async (req, res, next) => {
   try {
     const filter = {};
-    if (req.query.status) filter.status = req.query.status;
+    if (["Pending", "Confirmed", "In-Progress", "Completed", "Cancelled"].includes(req.query.status)) {
+      filter.status = req.query.status;
+    }
     const data = await collection("appointments").find(filter, { sort: { date: -1, startTime: -1 } });
     res.json({ success: true, data });
   } catch (err) {

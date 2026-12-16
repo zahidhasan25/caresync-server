@@ -3,7 +3,8 @@
 // never trusted from the request body.
 const express = require("express");
 const { collection, newId } = require("../db");
-const { timesOverlap, timeToMinutes, isValidDateString, isPastDate, todayDhaka } = require("../utils");
+const { timesOverlap, timeToMinutes, isValidDateString, isPastDate, isPastSlot, todayDhaka, validFee, makeMutex } = require("../utils");
+const slotLock = makeMutex();
 const { verifyToken, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
@@ -28,14 +29,15 @@ function validateSlotInput(body) {
   const { date, startTime, endTime, fee, mode } = body || {};
   if (!isValidDateString(date)) return "A valid date (YYYY-MM-DD) is required.";
   if (isPastDate(date)) return "Slot date cannot be in the past.";
+  if (isPastSlot(date, startTime)) return "Slot start time has already passed today. Please pick a later time.";
   if (timeToMinutes(startTime) === null || timeToMinutes(endTime) === null) {
     return "Valid startTime and endTime (HH:MM) are required.";
   }
   if (timeToMinutes(endTime) <= timeToMinutes(startTime)) {
     return "End time must be after start time.";
   }
-  if (fee !== undefined && (Number.isNaN(Number(fee)) || Number(fee) <= 0)) {
-    return "Fee must be a positive amount in BDT.";
+  if (fee !== undefined && validFee(fee) === null) {
+    return "Fee must be a positive amount in BDT (maximum 100000).";
   }
   if (mode && !["In-Person", "Online"].includes(mode)) {
     return "Mode must be In-Person or Online.";
@@ -49,10 +51,13 @@ router.get("/doctor/:doctorId", async (req, res, next) => {
     // Public listing never shows past slots (examiner must see bookable ones).
     const filter = { doctorId: req.params.doctorId, date: { $gte: todayDhaka() } };
     if (req.query.date) {
-      if (isPastDate(req.query.date)) return res.json({ success: true, data: [] });
+      if (!isValidDateString(req.query.date) || isPastDate(req.query.date)) {
+        return res.json({ success: true, data: [] });
+      }
       filter.date = req.query.date;
     }
-    const data = await collection("slots").find(filter, { sort: { date: 1, startTime: 1 } });
+    const all = await collection("slots").find(filter, { sort: { date: 1, startTime: 1 } });
+    const data = all.filter((slot) => !isPastSlot(slot.date, slot.startTime));
     res.json({ success: true, data });
   } catch (err) {
     next(err);
@@ -75,7 +80,8 @@ router.get("/my", verifyToken, requireRole("operator"), async (req, res, next) =
 });
 
 // POST /api/slots (operator) { date, startTime, endTime, fee, mode }
-router.post("/", verifyToken, requireRole("operator"), async (req, res, next) => {
+router.post("/", verifyToken, requireRole("operator"), (req, res, next) => slotLock(() => createSlot(req, res, next)));
+async function createSlot(req, res, next) {
   try {
     const doctor = await myDoctorProfile(req, res);
     if (!doctor) return;
@@ -108,20 +114,28 @@ router.post("/", verifyToken, requireRole("operator"), async (req, res, next) =>
       date,
       startTime,
       endTime,
-      fee: req.body.fee !== undefined ? Number(req.body.fee) : doctor.fee,
+      fee: req.body.fee !== undefined ? validFee(req.body.fee) : doctor.fee,
       mode: req.body.mode || "In-Person",
       status: "available",
       createdAt: new Date().toISOString(),
     };
-    await collection("slots").insertOne(slot);
+    try {
+      await collection("slots").insertOne(slot);
+    } catch (err) {
+      if (err.code === 11000) {
+        return res.status(409).json({ success: false, message: "You already have a slot at this date and start time." });
+      }
+      throw err;
+    }
     res.status(201).json({ success: true, message: "Slot created successfully.", data: slot });
   } catch (err) {
     next(err);
   }
-});
+}
 
 // PATCH /api/slots/:id (operator, own slot only)
-router.patch("/:id", verifyToken, requireRole("operator"), async (req, res, next) => {
+router.patch("/:id", verifyToken, requireRole("operator"), (req, res, next) => slotLock(() => patchSlot(req, res, next)));
+async function patchSlot(req, res, next) {
   try {
     const doctor = await myDoctorProfile(req, res);
     if (!doctor) return;
@@ -130,6 +144,16 @@ router.patch("/:id", verifyToken, requireRole("operator"), async (req, res, next
     if (!slot) return res.status(404).json({ success: false, message: "Slot not found." });
     if (slot.doctorId !== doctor._id) {
       return res.status(403).json({ success: false, message: "Forbidden: you can only edit your own slots." });
+    }
+    const activeBooking = await collection("appointments").findOne({
+      slotId: slot._id,
+      status: { $in: ["Pending", "Confirmed", "In-Progress"] },
+    });
+    if (activeBooking) {
+      return res.status(409).json({
+        success: false,
+        message: "This slot already has an appointment and cannot be edited. Cancel the appointment first or create a new slot.",
+      });
     }
     const merged = { ...slot, ...req.body };
     const error = validateSlotInput(merged);
@@ -145,7 +169,7 @@ router.patch("/:id", verifyToken, requireRole("operator"), async (req, res, next
       date: merged.date,
       startTime: merged.startTime,
       endTime: merged.endTime,
-      fee: Number(merged.fee),
+      fee: validFee(merged.fee),
       mode: merged.mode,
     };
     await slots.updateOne({ _id: slot._id }, { $set: updates });
@@ -153,7 +177,7 @@ router.patch("/:id", verifyToken, requireRole("operator"), async (req, res, next
   } catch (err) {
     next(err);
   }
-});
+}
 
 // DELETE /api/slots/:id (operator, own slot only)
 router.delete("/:id", verifyToken, requireRole("operator"), async (req, res, next) => {

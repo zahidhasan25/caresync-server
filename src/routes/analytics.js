@@ -99,9 +99,11 @@ router.get("/admin", verifyToken, requireRole("admin"), async (req, res, next) =
         { $sort: { appointments: -1 } },
         { $limit: 6 },
       ]);
-      const [agg] = await collection("payments").aggregate([
-        { $match: { status: "Paid" } },
-        { $group: { _id: null, totalRevenue: { $sum: "$amount" }, paidTransactions: { $sum: 1 } } },
+      // Revenue from paid, non-cancelled appointments (same basis as
+      // topSpecialties) so a paid-then-cancelled booking is not counted.
+      const [agg] = await collection("appointments").aggregate([
+        { $match: { status: { $in: REVENUE_STATUSES }, paymentStatus: "Paid" } },
+        { $group: { _id: null, totalRevenue: { $sum: "$fee" }, paidTransactions: { $sum: 1 } } },
         { $project: { _id: 0, totalRevenue: 1, paidTransactions: 1 } },
       ]);
       revenueAgg = agg || { totalRevenue: 0, paidTransactions: 0 };
@@ -115,10 +117,9 @@ router.get("/admin", verifyToken, requireRole("admin"), async (req, res, next) =
         byDept[a.department].revenue += a.fee;
       }
       topSpecialties = Object.values(byDept).sort((x, y) => y.appointments - x.appointments).slice(0, 6);
-      const paid = (await collection("payments").find({ status: "Paid" }));
       revenueAgg = {
-        totalRevenue: paid.reduce((sum, p) => sum + p.amount, 0),
-        paidTransactions: paid.length,
+        totalRevenue: appointments.reduce((sum, a) => sum + a.fee, 0),
+        paidTransactions: appointments.length,
       };
     }
 

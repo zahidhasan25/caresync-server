@@ -7,6 +7,8 @@ const crypto = require("crypto");
 const { collection, newId } = require("../db");
 const { verifyToken, requireRole } = require("../middleware/auth");
 const { confirmedCollision } = require("./appointments");
+const { makeMutex } = require("../utils");
+const initLock = makeMutex();
 
 const router = express.Router();
 
@@ -46,6 +48,9 @@ async function markPaidLocked(payment) {
   }
   if (appointment.paymentStatus === "Paid" && appointment.status !== "Pending") {
     return { ok: true, appointment };
+  }
+  if (!["Pending", "Confirmed"].includes(appointment.status)) {
+    return { ok: false, message: `This appointment is ${appointment.status} and cannot be confirmed by payment.` };
   }
   const collision = await confirmedCollision(
     appointment.doctorId, appointment.date, appointment.startTime, appointment._id, appointment.endTime
@@ -87,10 +92,11 @@ async function markFailed(payment, status) {
 }
 
 // POST /api/payments/init (patient) { appointmentId }
-router.post("/init", verifyToken, requireRole("patient"), async (req, res, next) => {
+router.post("/init", verifyToken, requireRole("patient"), (req, res, next) => initLock(() => initPayment(req, res, next)));
+async function initPayment(req, res, next) {
   try {
     const { appointmentId } = req.body || {};
-    if (!appointmentId) {
+    if (typeof appointmentId !== "string" || !appointmentId) {
       return res.status(400).json({ success: false, message: "appointmentId is required." });
     }
     const appointment = await collection("appointments").findOne({ _id: appointmentId });
@@ -108,16 +114,22 @@ router.post("/init", verifyToken, requireRole("patient"), async (req, res, next)
       });
     }
 
-    if (!sslConfigured()) {
+    {
+      // Reuse an existing unpaid session instead of creating a second
+      // payable session for the same appointment (double-charge risk).
       const existing = await collection("payments").findOne({
-        appointmentId: appointment._id, status: "Unpaid", gateway: "demo",
+        appointmentId: appointment._id, status: "Unpaid",
+        gateway: sslConfigured() ? "sslcommerz" : "demo",
       });
-      if (existing) {
+      if (existing && (!sslConfigured() || existing.paymentUrl)) {
         return res.json({
-          success: true, demo: true, gateway: "demo",
-          message: "Demo payment already started for this appointment.",
+          success: true, demo: !sslConfigured(), gateway: existing.gateway,
+          message: "Payment already started for this appointment.",
           transactionId: existing.transactionId, amount: existing.amount,
-          currency: "BDT", confirmEndpoint: "/api/payments/demo/confirm",
+          currency: "BDT",
+          ...(sslConfigured()
+            ? { paymentUrl: existing.paymentUrl }
+            : { confirmEndpoint: "/api/payments/demo/confirm" }),
         });
       }
     }
@@ -177,6 +189,7 @@ router.post("/init", verifyToken, requireRole("patient"), async (req, res, next)
     });
     const sslRes = await fetch(`${sslBaseUrl()}/gwprocess/v4/api.php`, {
       method: "POST",
+      signal: AbortSignal.timeout(20000),
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: form,
     });
@@ -189,6 +202,10 @@ router.post("/init", verifyToken, requireRole("patient"), async (req, res, next)
         message: "Could not start SSLCommerz payment session. Please try again.",
       });
     }
+    await collection("payments").updateOne(
+      { _id: payment._id },
+      { $set: { paymentUrl: sslData.GatewayPageURL, updatedAt: new Date().toISOString() } }
+    );
     res.json({
       success: true,
       demo: false,
@@ -201,13 +218,16 @@ router.post("/init", verifyToken, requireRole("patient"), async (req, res, next)
   } catch (err) {
     next(err);
   }
-});
+}
 
 // POST /api/payments/demo/confirm (patient) { transactionId }
 // Only works for demo payments; real SSLCommerz payments confirm via callbacks.
 router.post("/demo/confirm", verifyToken, requireRole("patient"), async (req, res, next) => {
   try {
     const { transactionId } = req.body || {};
+    if (typeof transactionId !== "string" || !transactionId) {
+      return res.status(400).json({ success: false, message: "transactionId is required." });
+    }
     const payment = await collection("payments").findOne({ transactionId });
     if (!payment) return res.status(404).json({ success: false, message: "Payment not found." });
     if (payment.patientId !== req.user._id) {
@@ -268,7 +288,8 @@ async function validateWithSslCommerz(valId, payment) {
 
 // SSLCommerz callbacks (POST form data with tran_id), redirect to client pages.
 async function handleCallback(req, res, outcome) {
-  const tranId = (req.body && (req.body.tran_id || req.body.transactionId)) || req.query.tran_id;
+  const rawTran = (req.body && (req.body.tran_id || req.body.transactionId)) || req.query.tran_id;
+  const tranId = typeof rawTran === "string" ? rawTran : null;
   const redirectBase = `${clientUrl()}/payment/${outcome}`;
   try {
     if (!tranId) return res.redirect(`${redirectBase}?error=missing_transaction`);
@@ -279,27 +300,27 @@ async function handleCallback(req, res, outcome) {
       // Demo payments confirm only through the authenticated demo endpoint,
       // never through a bare callback URL anyone could guess/share.
       if (payment.gateway === "demo") {
-        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${tranId}&error=demo_requires_checkout`);
+        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${encodeURIComponent(tranId)}&error=demo_requires_checkout`);
       }
       // Real gateway: never trust the callback alone. Require val_id and
       // verify status, transaction id and amount with SSLCommerz.
-      if (!sslConfigured() || !(req.body && req.body.val_id)) {
-        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${tranId}&error=validation_missing`);
+      if (!sslConfigured() || !(req.body && typeof req.body.val_id === "string" && req.body.val_id)) {
+        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${encodeURIComponent(tranId)}&error=validation_missing`);
       }
       const valid = await validateWithSslCommerz(req.body.val_id, payment);
       if (!valid) {
         await markFailed(payment, "Failed");
-        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${tranId}&error=validation_failed`);
+        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${encodeURIComponent(tranId)}&error=validation_failed`);
       }
       const result = await markPaid(payment);
       if (!result.ok) {
-        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${tranId}&error=${encodeURIComponent(result.message)}`);
+        return res.redirect(`${clientUrl()}/payment/fail?tran_id=${encodeURIComponent(tranId)}&error=${encodeURIComponent(result.message)}`);
       }
-      return res.redirect(`${redirectBase}?tran_id=${tranId}`);
+      return res.redirect(`${redirectBase}?tran_id=${encodeURIComponent(tranId)}`);
     }
 
     await markFailed(payment, outcome === "cancel" ? "Cancelled" : "Failed");
-    return res.redirect(`${redirectBase}?tran_id=${tranId}`);
+    return res.redirect(`${redirectBase}?tran_id=${encodeURIComponent(tranId)}`);
   } catch (err) {
     console.error("[payments] callback error:", err.message);
     return res.redirect(`${clientUrl()}/payment/fail?error=server_error`);
@@ -317,13 +338,14 @@ router.get("/cancel", (req, res) => handleCallback(req, res, "cancel"));
 // the patient's browser never returns to the success URL.
 router.post("/ipn", async (req, res) => {
   try {
-    const tranId = req.body && (req.body.tran_id || req.body.transactionId);
+    const rawTran = req.body && (req.body.tran_id || req.body.transactionId);
+    const tranId = typeof rawTran === "string" ? rawTran : null;
     if (!tranId || !sslConfigured()) return res.json({ success: true, message: "IPN received." });
     const payment = await collection("payments").findOne({ transactionId: tranId });
     if (!payment || payment.gateway === "demo" || payment.status === "Paid") {
       return res.json({ success: true, message: "IPN received." });
     }
-    if (req.body.val_id && (await validateWithSslCommerz(req.body.val_id, payment))) {
+    if (typeof req.body.val_id === "string" && req.body.val_id && (await validateWithSslCommerz(req.body.val_id, payment))) {
       await markPaid(payment);
     }
     return res.json({ success: true, message: "IPN processed." });

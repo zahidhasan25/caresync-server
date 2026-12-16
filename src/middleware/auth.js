@@ -3,11 +3,22 @@
 // loads the current user, and rejects with 401 (not logged in) /
 // 403 (logged in but wrong role or suspended).
 const jwt = require("jsonwebtoken");
+const crypto = require("crypto");
 const { collection } = require("../db");
 const { publicUser } = require("../utils");
 
+let ephemeralSecret = null;
 function jwtSecret() {
-  return process.env.JWT_SECRET || "caresync-dev-secret-change-me";
+  const configured = process.env.JWT_SECRET;
+  if (configured && !configured.includes("change")) return configured;
+  if (process.env.NODE_ENV === "production") {
+    // A known default secret would let anyone forge an admin token.
+    // Use a random per-instance secret instead (sessions may reset on
+    // cold start until JWT_SECRET is set in the hosting dashboard).
+    if (!ephemeralSecret) ephemeralSecret = crypto.randomBytes(32).toString("hex");
+    return ephemeralSecret;
+  }
+  return configured || "caresync-dev-secret-change-me";
 }
 
 function signToken(user) {
@@ -58,7 +69,7 @@ async function verifyToken(req, res, next) {
     }
     let payload;
     try {
-      payload = jwt.verify(token, jwtSecret());
+      payload = jwt.verify(token, jwtSecret(), { algorithms: ["HS256"] });
     } catch {
       return res.status(401).json({ success: false, message: "Unauthorized: invalid or expired token." });
     }
@@ -81,7 +92,7 @@ async function optionalAuth(req, res, next) {
   try {
     const token = extractToken(req);
     if (token) {
-      const payload = jwt.verify(token, jwtSecret());
+      const payload = jwt.verify(token, jwtSecret(), { algorithms: ["HS256"] });
       const user = await collection("users").findOne({ _id: payload.sub });
       if (user && user.status !== "suspended") req.user = publicUser(user);
     }

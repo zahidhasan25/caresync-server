@@ -11,7 +11,7 @@ router.use(verifyToken, requireRole("admin"));
 router.get("/doctors", async (req, res, next) => {
   try {
     const filter = {};
-    if (req.query.status) filter.status = req.query.status;
+    if (["pending", "approved", "rejected"].includes(req.query.status)) filter.status = req.query.status;
     const data = await collection("doctors").find(filter, { sort: { createdAt: -1 } });
     res.json({ success: true, data });
   } catch (err) {
@@ -76,7 +76,7 @@ router.patch("/doctors/:id/verify", async (req, res, next) => {
 router.get("/users", async (req, res, next) => {
   try {
     const filter = {};
-    if (req.query.role) filter.role = req.query.role;
+    if (["admin", "operator", "patient"].includes(req.query.role)) filter.role = req.query.role;
     const users = await collection("users").find(filter, { sort: { createdAt: -1 } });
     res.json({ success: true, data: users.map(publicUser) });
   } catch (err) {
@@ -151,7 +151,7 @@ router.patch("/users/:id/role", async (req, res, next) => {
 router.get("/transactions", async (req, res, next) => {
   try {
     const filter = {};
-    if (req.query.status) filter.status = req.query.status;
+    if (["Paid", "Unpaid", "Failed", "Cancelled"].includes(req.query.status)) filter.status = req.query.status;
     const data = await collection("payments").find(filter, { sort: { createdAt: -1 } });
     res.json({ success: true, data });
   } catch (err) {

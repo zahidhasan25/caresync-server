@@ -19,8 +19,14 @@ const SORTS = {
 // GET /api/doctors?search=&department=&location=&minFee=&maxFee=&sort=rating&page=1&limit=9
 router.get("/", async (req, res, next) => {
   try {
-    const { search, department, location, minFee, maxFee, sort } = req.query;
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    // Query values must be plain strings: ?department[$ne]=x would
+    // otherwise become a Mongo operator object (NoSQL injection).
+    const str = (v) => (typeof v === "string" ? v.slice(0, 120) : "");
+    const search = str(req.query.search);
+    const department = str(req.query.department);
+    const location = str(req.query.location);
+    const { minFee, maxFee, sort } = req.query;
+    const page = Math.min(10000, Math.max(1, parseInt(req.query.page, 10) || 1));
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 9));
 
     // Only admin-approved doctors are public.

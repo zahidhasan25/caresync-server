@@ -53,6 +53,9 @@ function matches(doc, filter = {}) {
       if (cond.$lte !== undefined && !(value <= cond.$lte)) return false;
       if (cond.$gt !== undefined && !(value > cond.$gt)) return false;
       if (cond.$lt !== undefined && !(value < cond.$lt)) return false;
+      // Unknown operator objects match nothing (injection defence).
+      const known = ["$in", "$ne", "$regex", "$options", "$gte", "$lte", "$gt", "$lt"];
+      if (Object.keys(cond).some((k) => k.startsWith("$") && !known.includes(k))) return false;
       return true;
     }
     if (cond instanceof RegExp) return cond.test(String(value ?? ""));
@@ -77,6 +80,29 @@ function applyOptions(docs, options = {}) {
   return out;
 }
 
+// Mirror the Mongo unique indexes in memory mode so duplicate/race
+// behaviour is the same locally as in production.
+const MEMORY_UNIQUE = {
+  users: [["email"]],
+  departments: [["slug"]],
+  doctors: [["userId"]],
+  slots: [["doctorId", "date", "startTime"]],
+  wishlist: [["patientId", "doctorId"]],
+  payments: [["transactionId"]],
+};
+function memoryDuplicate(name, arr, doc) {
+  if (arr.some((d) => d._id === doc._id)) return true;
+  for (const fields of MEMORY_UNIQUE[name] || []) {
+    if (fields.some((f) => doc[f] === null || doc[f] === undefined)) continue;
+    if (arr.some((d) => fields.every((f) => String(d[f]) === String(doc[f])))) return true;
+  }
+  if (name === "appointments" && ["Confirmed", "In-Progress", "Completed"].includes(doc.status)) {
+    if (arr.some((d) => d.doctorId === doc.doctorId && d.date === doc.date &&
+      d.startTime === doc.startTime && ["Confirmed", "In-Progress", "Completed"].includes(d.status))) return true;
+  }
+  return false;
+}
+
 function memoryCollection(name) {
   const arr = memory[name];
   return {
@@ -89,25 +115,41 @@ function memoryCollection(name) {
     },
     async insertOne(doc) {
       const withId = { _id: doc._id || newId(), ...doc };
+      if (memoryDuplicate(name, arr, withId)) {
+        const err = new Error("E11000 duplicate key error (in-memory unique index)");
+        err.code = 11000;
+        throw err;
+      }
       arr.push(withId);
       return { insertedId: withId._id, doc: { ...withId } };
     },
     async insertMany(docs) {
-      const inserted = docs.map((doc) => ({ _id: doc._id || newId(), ...doc }));
-      arr.push(...inserted);
+      const inserted = [];
+      for (const doc of docs) {
+        const withId = { _id: doc._id || newId(), ...doc };
+        if (memoryDuplicate(name, arr, withId)) continue; // duplicate-tolerant, like Mongo ordered:false
+        arr.push(withId);
+        inserted.push(withId);
+      }
       return { insertedCount: inserted.length, docs: inserted };
     },
     async updateOne(filter, update) {
       const found = arr.find((d) => matches(d, filter));
       if (!found) return { modifiedCount: 0 };
-      if (update.$set) Object.assign(found, update.$set);
+      if (update.$set) {
+        const { __proto__, constructor, prototype, ...safe } = update.$set;
+        Object.assign(found, safe);
+      }
       return { modifiedCount: 1 };
     },
     async updateMany(filter, update) {
       let modifiedCount = 0;
       for (const doc of arr) {
         if (matches(doc, filter)) {
-          if (update.$set) Object.assign(doc, update.$set);
+          if (update.$set) {
+            const { __proto__, constructor, prototype, ...safe } = update.$set;
+            Object.assign(doc, safe);
+          }
           modifiedCount++;
         }
       }

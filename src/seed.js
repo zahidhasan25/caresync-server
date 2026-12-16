@@ -2,8 +2,19 @@
 // and past completed appointments/payments so analytics show real numbers.
 // Runs only when the users collection is empty.
 const bcrypt = require("bcryptjs");
+const crypto = require("crypto");
 const { collection, newId } = require("./db");
 const { dateOffset } = require("./utils");
+
+// Deterministic seed IDs: if two serverless instances seed at the same
+// time, the second insert hits duplicate-key on _id instead of creating
+// a second copy of every doctor/department.
+function seedId(kind, key) {
+  return crypto.createHash("md5").update(`caresync-seed-${kind}-${key}`).digest("hex").slice(0, 24);
+}
+function isFriday(dateStr) {
+  return new Date(`${dateStr}T12:00:00Z`).getUTCDay() === 5;
+}
 
 const DEPARTMENTS = [
   { name: "Cardiology", slug: "cardiology", icon: "heart-pulse", description: "Heart and cardiovascular care, ECG, echocardiogram and hypertension management." },
@@ -49,11 +60,13 @@ async function topUpSlots() {
   for (const doctor of doctors) {
     for (let day = 1; day <= 7; day++) {
       const date = dateOffset(day);
+      if (isFriday(date)) continue; // chamber closed on Friday
       const picks = [SLOT_TIMES[(day + doctor.name.length) % SLOT_TIMES.length], SLOT_TIMES[(day + 3) % SLOT_TIMES.length]];
       for (const [startTime, endTime] of picks) {
         if (have.has(`${doctor._id}|${date}|${startTime}`)) continue;
         missing.push({
-          _id: newId(), doctorId: doctor._id, userId: doctor.userId || null,
+          _id: seedId("slot", `${doctor._id}|${date}|${startTime}`),
+          doctorId: doctor._id, userId: doctor.userId || null,
           doctorName: doctor.name, clinic: doctor.clinic, department: doctor.department,
           date, startTime, endTime, fee: doctor.fee,
           mode: startTime >= "16:00" ? "Online" : "In-Person",
@@ -72,36 +85,57 @@ async function topUpSlots() {
 async function seed() {
   const users = collection("users");
   const existing = await users.countDocuments();
-  if (existing > 0) {
+  const existingDoctors = await collection("doctors").countDocuments();
+  if (existing > 0 && existingDoctors > 0) {
+    // Backfill registration numbers on databases seeded before the field
+    // existed (admin license review + PDF invoice use it).
+    const doctors = await collection("doctors").find({});
+    let i = 0;
+    for (const doctor of doctors) {
+      i += 1;
+      if (!doctor.registrationNo) {
+        await collection("doctors").updateOne(
+          { _id: doctor._id },
+          { $set: { registrationNo: `BMDC-${42000 + i * 137}` } }
+        );
+      }
+    }
     console.log("[seed] Data already exists, skipping seed");
     await topUpSlots();
     return;
+  }
+  if (existing > 0) {
+    // Partial seed (crash/concurrent cold start): fall through and seed
+    // the missing collections; deterministic IDs + unique indexes make
+    // re-inserting the existing rows a no-op.
+    console.log("[seed] Partial seed detected, completing missing collections");
   }
   const now = new Date().toISOString();
   const hash = (pw) => bcrypt.hashSync(pw, 10);
 
   // --- Accounts (credentials documented in README for the examiner) ---
-  const admin = { _id: newId(), name: "CareSync Admin", email: "admin@caresync.com", passwordHash: hash("Admin@1234"), role: "admin", image: "", phone: "+8801700000000", bio: "Platform administrator", status: "active", provider: "local", createdAt: now };
-  const demoDoctorUser = { _id: newId(), name: "Dr. Ariful Islam", email: "doctor@caresync.com", passwordHash: hash("Doctor@123"), role: "operator", image: DOCTORS[0].image, phone: "+8801711000001", bio: DOCTORS[0].bio, status: "active", provider: "local", createdAt: now };
-  const demoPatient = { _id: newId(), name: "Rahim Uddin", email: "patient@caresync.com", passwordHash: hash("Patient@123"), role: "patient", image: "https://i.pravatar.cc/300?img=3", phone: "+8801811000002", bio: "Demo patient account", status: "active", provider: "local", createdAt: now };
+  const admin = { _id: seedId("user", "admin@caresync.com"), name: "CareSync Admin", email: "admin@caresync.com", passwordHash: hash("Admin@1234"), role: "admin", image: "", phone: "+8801700000000", bio: "Platform administrator", status: "active", provider: "local", createdAt: now };
+  const demoDoctorUser = { _id: seedId("user", "doctor@caresync.com"), name: "Dr. Ariful Islam", email: "doctor@caresync.com", passwordHash: hash("Doctor@123"), role: "operator", image: DOCTORS[0].image, phone: "+8801711000001", bio: DOCTORS[0].bio, status: "active", provider: "local", createdAt: now };
+  const demoPatient = { _id: seedId("user", "patient@caresync.com"), name: "Rahim Uddin", email: "patient@caresync.com", passwordHash: hash("Patient@123"), role: "patient", image: "https://i.pravatar.cc/300?img=3", phone: "+8801811000002", bio: "Demo patient account", status: "active", provider: "local", createdAt: now };
   const extraPatients = [
     { name: "Fatema Begum", email: "fatema@example.com" },
     { name: "Jamal Hossain", email: "jamal@example.com" },
     { name: "Mitu Rani Das", email: "mitu@example.com" },
   ].map((p, i) => ({
-    _id: newId(), name: p.name, email: p.email, passwordHash: hash("Patient@123"),
+    _id: seedId("user", p.email), name: p.name, email: p.email, passwordHash: hash("Patient@123"),
     role: "patient", image: `https://i.pravatar.cc/300?img=${20 + i}`, phone: "", bio: "",
     status: "active", provider: "local", createdAt: now,
   }));
   await users.insertMany([admin, demoDoctorUser, demoPatient, ...extraPatients]);
 
   await collection("departments").insertMany(
-    DEPARTMENTS.map((d) => ({ _id: newId(), ...d, createdAt: now }))
+    DEPARTMENTS.map((d) => ({ _id: seedId("dept", d.slug), ...d, createdAt: now }))
   );
 
   // --- Doctor profiles (first one belongs to the demo operator account) ---
   const doctorDocs = DOCTORS.map((d, i) => ({
-    _id: newId(),
+    _id: seedId("doctor", d.name),
+    registrationNo: `BMDC-${42000 + (i + 1) * 137}`,
     userId: i === 0 ? demoDoctorUser._id : null,
     email: i === 0 ? demoDoctorUser.email : `doctor${i + 1}@caresync.example.com`,
     availableDays: ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"],
@@ -116,11 +150,13 @@ async function seed() {
   const slots = [];
   for (const doctor of approvedDoctors) {
     for (let day = 1; day <= 7; day++) {
+      if (isFriday(dateOffset(day))) continue; // chamber closed on Friday
       // Two slots per doctor per day, rotated so the calendar looks natural.
       const picks = [slotTimes[(day + doctor.name.length) % slotTimes.length], slotTimes[(day + 3) % slotTimes.length]];
       for (const [startTime, endTime] of picks) {
         slots.push({
-          _id: newId(), doctorId: doctor._id, userId: doctor.userId,
+          _id: seedId("slot", `${doctor._id}|${dateOffset(day)}|${startTime}`),
+          doctorId: doctor._id, userId: doctor.userId,
           doctorName: doctor.name, clinic: doctor.clinic, department: doctor.department,
           date: dateOffset(day), startTime, endTime, fee: doctor.fee,
           mode: startTime >= "16:00" ? "Online" : "In-Person",
@@ -139,11 +175,12 @@ async function seed() {
   for (const doctor of approvedDoctors.slice(0, 8)) {
     for (const daysAgo of [75, 45, 18, 6]) {
       const patient = patients[n % patients.length];
-      const appointmentId = newId();
+      const appointmentId = seedId("appt", `${doctor._id}|${daysAgo}`);
       const date = dateOffset(-daysAgo);
       appointments.push({
         _id: appointmentId, patientId: patient._id, patientName: patient.name, patientEmail: patient.email,
-        doctorId: doctor._id, doctorName: doctor.name, department: doctor.department,
+        doctorId: doctor._id, doctorName: doctor.name, doctorRegNo: doctor.registrationNo || "",
+        department: doctor.department,
         slotId: null, date, startTime: "11:00", endTime: "11:30",
         mode: daysAgo % 2 ? "Online" : "In-Person", fee: doctor.fee,
         status: "Completed", paymentStatus: "Paid",
@@ -151,7 +188,7 @@ async function seed() {
         notes: "Patient responded well to treatment.", createdAt: new Date(Date.now() - daysAgo * 86400000).toISOString(),
       });
       payments.push({
-        _id: newId(), appointmentId, patientId: patient._id, doctorId: doctor._id,
+        _id: seedId("pay", appointmentId), appointmentId, patientId: patient._id, doctorId: doctor._id,
         amount: doctor.fee, currency: "BDT",
         transactionId: `CS-SEED-${1000 + n}`, bookingRef: `BK-${1000 + n}`,
         status: "Paid", gateway: "demo",

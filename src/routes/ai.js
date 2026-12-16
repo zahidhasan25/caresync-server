@@ -43,7 +43,7 @@ function ruleBasedTriage(message) {
 
 async function geminiTriage(message) {
   const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const departments = TRIAGE_RULES.map((r) => r.department).join(", ");
   const prompt =
     `You are the CareSync AI Health Assistant for a Bangladeshi telehealth platform. ` +
@@ -53,7 +53,7 @@ async function geminiTriage(message) {
     `Reply ONLY with valid JSON in this shape: {"reply": "...", "department": "..."}`;
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
     body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
     signal: AbortSignal.timeout(15000),
   });
@@ -75,7 +75,7 @@ async function geminiTriage(message) {
 router.post("/health-assistant", optionalAuth, async (req, res, next) => {
   try {
     const { message } = req.body || {};
-    if (!message || String(message).trim().length < 3) {
+    if (typeof message !== "string" || message.trim().length < 3) {
       return res.status(400).json({
         success: false,
         message: "Please describe your symptoms or health question.",

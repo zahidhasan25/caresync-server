@@ -51,8 +51,11 @@ if (process.env.NODE_ENV === "production") {
 const allowedOrigins = [
   process.env.CLIENT_URL,
   ...(process.env.CLIENT_URLS || "").split(","),
-  "http://localhost:3000",
-  "http://127.0.0.1:3000",
+  // Localhost origins only outside production: a credentialed CORS
+  // allowance for localhost on the live server is an unnecessary risk.
+  ...(process.env.NODE_ENV === "production"
+    ? []
+    : ["http://localhost:3000", "http://127.0.0.1:3000"]),
 ]
   .map((o) => (o || "").trim().replace(/\/+$/, ""))
   .filter(Boolean);
@@ -83,6 +86,12 @@ function rateLimit(windowMs, max) {
     }
     bucket.push(now);
     rateBuckets.set(key, bucket);
+    if (rateBuckets.size > 5000) {
+      // Prune stale buckets so the map cannot grow without bound.
+      for (const [k, v] of rateBuckets) {
+        if (!v.length || now - v[v.length - 1] >= windowMs) rateBuckets.delete(k);
+      }
+    }
     next();
   };
 }
@@ -91,7 +100,7 @@ app.use("/api/auth/register", rateLimit(15 * 60 * 1000, 30));
 app.use("/api/ai", rateLimit(60 * 1000, 30));
 app.use("/api/contact", rateLimit(60 * 1000, 20));
 app.use(express.json({ limit: "1mb" }));
-app.use(express.urlencoded({ extended: true })); // SSLCommerz callbacks post form data
+app.use(express.urlencoded({ extended: true, limit: "100kb" })); // SSLCommerz callbacks post form data
 app.use(cookieParser());
 app.use(async (req, res, next) => {
   try {
@@ -139,10 +148,18 @@ app.use((req, res) => {
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
   console.error("[error]", err.message);
-  res.status(err.status || 500).json({
-    success: false,
-    message: err.message || "Internal server error.",
-  });
+  const status = err.status || err.statusCode || 500;
+  // Never leak internals (parser details, Mongo errors, stack hints) on
+  // 5xx; 4xx messages are ours and safe to show as a toast.
+  const message =
+    status === 413
+      ? "Request is too large."
+      : status === 400 && err.type === "entity.parse.failed"
+        ? "Invalid request data."
+        : status < 500
+          ? err.message
+          : "Internal server error. Please try again.";
+  res.status(status).json({ success: false, message });
 });
 
 if (require.main === module) {
