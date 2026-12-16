@@ -132,7 +132,10 @@ router.get("/google", (req, res) => {
   const state = crypto.randomBytes(16).toString("hex");
   res.cookie("oauth_state", state, {
     httpOnly: true,
-    sameSite: "lax",
+    // Cross-site in production (client/server on different domains):
+    // SameSite=None + Secure so the state cookie survives the Google
+    // redirect back to this server. Lax is fine for localhost.
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
     secure: process.env.NODE_ENV === "production",
     maxAge: 10 * 60 * 1000,
     path: "/",
@@ -203,8 +206,11 @@ router.get("/google/callback", async (req, res) => {
     if (user.status === "suspended") {
       return res.redirect(`${clientUrl()}/login?error=account_suspended`);
     }
-    setAuthCookie(res, signToken(user));
-    res.redirect(`${clientUrl()}/auth/callback?google=success`);
+    const token = signToken(user);
+    setAuthCookie(res, token);
+    // Also pass the JWT in the URL fragment (never sent to servers/logs)
+    // as a fallback for browsers blocking the cross-site auth cookie.
+    res.redirect(`${clientUrl()}/auth/callback?google=success#token=${token}`);
   } catch (err) {
     console.error("[google] callback error:", err.message);
     res.redirect(`${clientUrl()}/login?error=google_failed`);
