@@ -1,7 +1,8 @@
-// Payment integration: SSLCommerz sandbox when store credentials are set,
-// otherwise a clearly-labelled DEMO flow so booking -> payment -> confirmed
-// is testable locally without keys. Demo payments never pretend to be real
-// SSLCommerz responses (gateway field is "demo", response has demo: true).
+// Payment integration: Stripe Checkout (test mode) when STRIPE_SECRET_KEY is
+// set, else SSLCommerz sandbox when store credentials are set, otherwise a
+// clearly-labelled DEMO flow so booking -> payment -> confirmed is testable
+// locally without keys. Demo payments never pretend to be real gateway
+// responses (gateway field is "demo", response has demo: true).
 const express = require("express");
 const crypto = require("crypto");
 const { collection, newId } = require("../db");
@@ -20,6 +21,16 @@ function serverUrl(req) {
 }
 function sslConfigured() {
   return Boolean(process.env.SSLCOMMERZ_STORE_ID && process.env.SSLCOMMERZ_STORE_PASSWORD);
+}
+function stripeConfigured() {
+  return Boolean(process.env.STRIPE_SECRET_KEY);
+}
+// Which gateway a new payment uses. Stripe wins when its key is present so
+// the assignment's Stripe option works even without SSLCommerz store keys.
+function activeGateway() {
+  if (stripeConfigured()) return "stripe";
+  if (sslConfigured()) return "sslcommerz";
+  return "demo";
 }
 function sslBaseUrl() {
   return process.env.SSLCOMMERZ_IS_LIVE === "true"
@@ -117,19 +128,19 @@ async function initPayment(req, res, next) {
     {
       // Reuse an existing unpaid session instead of creating a second
       // payable session for the same appointment (double-charge risk).
+      const gateway = activeGateway();
       const existing = await collection("payments").findOne({
-        appointmentId: appointment._id, status: "Unpaid",
-        gateway: sslConfigured() ? "sslcommerz" : "demo",
+        appointmentId: appointment._id, status: "Unpaid", gateway,
       });
-      if (existing && (!sslConfigured() || existing.paymentUrl)) {
+      if (existing && (gateway === "demo" || existing.paymentUrl)) {
         return res.json({
-          success: true, demo: !sslConfigured(), gateway: existing.gateway,
+          success: true, demo: gateway === "demo", gateway: existing.gateway,
           message: "Payment already started for this appointment.",
           transactionId: existing.transactionId, amount: existing.amount,
           currency: "BDT",
-          ...(sslConfigured()
-            ? { paymentUrl: existing.paymentUrl }
-            : { confirmEndpoint: "/api/payments/demo/confirm" }),
+          ...(gateway === "demo"
+            ? { confirmEndpoint: "/api/payments/demo/confirm" }
+            : { paymentUrl: existing.paymentUrl }),
         });
       }
     }
@@ -144,20 +155,24 @@ async function initPayment(req, res, next) {
       transactionId,
       bookingRef: appointment._id,
       status: "Unpaid",
-      gateway: sslConfigured() ? "sslcommerz" : "demo",
+      gateway: activeGateway(),
       createdAt: new Date().toISOString(),
       paidAt: null,
     };
     await collection("payments").insertOne(payment);
 
-    if (!sslConfigured()) {
-      // DEMO flow (no SSLCommerz keys configured).
+    if (payment.gateway === "stripe") {
+      return startStripeCheckout(req, res, payment, appointment);
+    }
+
+    if (payment.gateway === "demo") {
+      // DEMO flow (no gateway keys configured).
       return res.json({
         success: true,
         demo: true,
         gateway: "demo",
         message:
-          "SSLCommerz keys are not configured, so this is a DEMO payment. Call POST /api/payments/demo/confirm with the transactionId to simulate a successful payment.",
+          "No payment gateway keys are configured, so this is a DEMO payment. Call POST /api/payments/demo/confirm with the transactionId to simulate a successful payment.",
         transactionId,
         amount: payment.amount,
         currency: "BDT",
@@ -233,16 +248,16 @@ router.post("/demo/confirm", verifyToken, requireRole("patient"), async (req, re
     if (payment.patientId !== req.user._id) {
       return res.status(403).json({ success: false, message: "Forbidden: this is not your payment." });
     }
-    if (sslConfigured()) {
+    if (activeGateway() !== "demo") {
       return res.status(400).json({
         success: false,
-        message: "SSLCommerz is configured, so demo payment confirmation is disabled.",
+        message: "A real payment gateway is configured, so demo payment confirmation is disabled.",
       });
     }
     if (payment.gateway !== "demo") {
       return res.status(400).json({
         success: false,
-        message: "This is an SSLCommerz payment; it confirms through the gateway callback, not the demo endpoint.",
+        message: "This is a gateway payment; it confirms through the gateway callback, not the demo endpoint.",
       });
     }
     if (payment.status === "Paid") {
@@ -259,6 +274,131 @@ router.post("/demo/confirm", verifyToken, requireRole("patient"), async (req, re
     });
   } catch (err) {
     next(err);
+  }
+});
+
+
+// ---- Stripe Checkout (test mode) ----
+// Uses Stripe's REST API directly (no SDK dependency). The patient pays on
+// Stripe's hosted page with a test card (4242 4242 4242 4242); Stripe then
+// redirects back to /api/payments/stripe/success, where we re-fetch the
+// Checkout Session from Stripe and only confirm if Stripe itself says the
+// session is paid, for this transaction, amount and currency.
+async function stripeApi(path, form) {
+  // GETs (session verification) retry on network failure: a transient
+  // fetch error must not fail a payment Stripe already collected.
+  const attempts = form ? 1 : 4;
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await stripeApiOnce(path, form);
+    } catch (err) {
+      lastError = err;
+      if (attempt < attempts) await new Promise((r) => setTimeout(r, attempt * 1500));
+    }
+  }
+  throw lastError;
+}
+
+async function stripeApiOnce(path, form) {
+  const res = await fetch(`https://api.stripe.com${path}`, {
+    method: form ? "POST" : "GET",
+    signal: AbortSignal.timeout(20000),
+    headers: {
+      Authorization: `Bearer ${process.env.STRIPE_SECRET_KEY}`,
+      ...(form ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
+    },
+    body: form || undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const message = (data.error && data.error.message) || `Stripe request failed (${res.status})`;
+    throw new Error(message);
+  }
+  return data;
+}
+
+async function startStripeCheckout(req, res, payment, appointment) {
+  const form = new URLSearchParams({
+    mode: "payment",
+    success_url: `${serverUrl(req)}/api/payments/stripe/success?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${clientUrl()}/payment/cancel?tran_id=${encodeURIComponent(payment.transactionId)}`,
+    client_reference_id: payment.transactionId,
+    customer_email: req.user.email,
+    "metadata[transactionId]": payment.transactionId,
+    "metadata[appointmentId]": appointment._id,
+    "payment_intent_data[metadata][transactionId]": payment.transactionId,
+    "line_items[0][quantity]": "1",
+    "line_items[0][price_data][currency]": "bdt",
+    "line_items[0][price_data][unit_amount]": String(Math.round(Number(payment.amount) * 100)),
+    "line_items[0][price_data][product_data][name]":
+      `CareSync consultation with ${appointment.doctorName}`,
+    "line_items[0][price_data][product_data][description]":
+      `${appointment.department || "Specialist"} consultation on ${appointment.date} at ${appointment.startTime}`,
+  });
+  let session;
+  try {
+    session = await stripeApi("/v1/checkout/sessions", form);
+  } catch (err) {
+    console.error("[stripe] session failed:", err.message);
+    await markFailed(payment, "Failed");
+    return res.status(502).json({
+      success: false,
+      message: "Could not start Stripe payment session. Please try again.",
+    });
+  }
+  await collection("payments").updateOne(
+    { _id: payment._id },
+    { $set: { paymentUrl: session.url, stripeSessionId: session.id, updatedAt: new Date().toISOString() } }
+  );
+  return res.json({
+    success: true,
+    demo: false,
+    gateway: "stripe",
+    transactionId: payment.transactionId,
+    amount: payment.amount,
+    currency: "BDT",
+    paymentUrl: session.url,
+  });
+}
+
+// Stripe redirects the patient's browser here after Checkout. Never trust
+// the redirect alone: fetch the session from Stripe and verify it.
+router.get("/stripe/success", async (req, res) => {
+  const fail = (error) => res.redirect(`${clientUrl()}/payment/fail?error=${encodeURIComponent(error)}`);
+  try {
+    const sessionId = typeof req.query.session_id === "string" ? req.query.session_id : null;
+    if (!sessionId || !stripeConfigured()) return fail("validation_missing");
+    const session = await stripeApi(`/v1/checkout/sessions/${encodeURIComponent(sessionId)}`);
+    const tranId = session.metadata && session.metadata.transactionId;
+    if (!tranId) return fail("payment_not_found");
+    const payment = await collection("payments").findOne({ transactionId: tranId });
+    if (!payment || payment.gateway !== "stripe") return fail("payment_not_found");
+    const valid =
+      session.payment_status === "paid" &&
+      session.status === "complete" &&
+      String(session.currency || "").toLowerCase() === "bdt" &&
+      Math.abs(Number(session.amount_total) - Math.round(Number(payment.amount) * 100)) < 1;
+    if (!valid) {
+      await markFailed(payment, "Failed");
+      return res.redirect(
+        `${clientUrl()}/payment/fail?tran_id=${encodeURIComponent(tranId)}&error=validation_failed`
+      );
+    }
+    await collection("payments").updateOne(
+      { _id: payment._id },
+      { $set: { stripePaymentIntentId: session.payment_intent || null, updatedAt: new Date().toISOString() } }
+    );
+    const result = await markPaid(payment);
+    if (!result.ok) {
+      return res.redirect(
+        `${clientUrl()}/payment/fail?tran_id=${encodeURIComponent(tranId)}&error=${encodeURIComponent(result.message)}`
+      );
+    }
+    return res.redirect(`${clientUrl()}/payment/success?tran_id=${encodeURIComponent(tranId)}`);
+  } catch (err) {
+    console.error("[stripe] success verification error:", err.message);
+    return fail("server_error");
   }
 });
 
@@ -299,7 +439,7 @@ async function handleCallback(req, res, outcome) {
     if (outcome === "success") {
       // Demo payments confirm only through the authenticated demo endpoint,
       // never through a bare callback URL anyone could guess/share.
-      if (payment.gateway === "demo") {
+      if (payment.gateway !== "sslcommerz") {
         return res.redirect(`${clientUrl()}/payment/fail?tran_id=${encodeURIComponent(tranId)}&error=demo_requires_checkout`);
       }
       // Real gateway: never trust the callback alone. Require val_id and
@@ -342,7 +482,7 @@ router.post("/ipn", async (req, res) => {
     const tranId = typeof rawTran === "string" ? rawTran : null;
     if (!tranId || !sslConfigured()) return res.json({ success: true, message: "IPN received." });
     const payment = await collection("payments").findOne({ transactionId: tranId });
-    if (!payment || payment.gateway === "demo" || payment.status === "Paid") {
+    if (!payment || payment.gateway !== "sslcommerz" || payment.status === "Paid") {
       return res.json({ success: true, message: "IPN received." });
     }
     if (typeof req.body.val_id === "string" && req.body.val_id && (await validateWithSslCommerz(req.body.val_id, payment))) {

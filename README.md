@@ -12,7 +12,7 @@ Backend API for **CareSync**, a next-generation telehealth and specialist care b
 - MongoDB Atlas (native `mongodb` driver) with an in-memory fallback for local demo runs
 - JWT authentication (httpOnly cookie + Bearer token) with role-based middleware
 - Google OAuth login
-- SSLCommerz sandbox payment gateway (with a clearly-labelled demo flow when keys are not configured)
+- Stripe Checkout test-mode payments (SSLCommerz sandbox also supported; clearly-labelled demo flow when no gateway keys are configured)
 - Gemini API for the AI Health Assistant (with rule-based triage fallback)
 
 ## Test Credentials
@@ -29,7 +29,7 @@ Backend API for **CareSync**, a next-generation telehealth and specialist care b
 - Specialist catalog with compound filtering (search, department, fee range, location), sorting and server-side pagination
 - Consultation slot management with overlap prevention; doctor identity auto-injected from the session
 - Appointment booking with double-booking prevention, status flow (Pending → Confirmed → In-Progress → Completed / Cancelled), digital prescriptions
-- SSLCommerz sandbox payments with success/fail/cancel callbacks and transaction records
+- Stripe Checkout / SSLCommerz sandbox payments with success/fail/cancel callbacks and transaction records
 - AI Health Assistant: symptom triage, department recommendation, suggested specialists, safety disclaimer
 - MongoDB aggregation analytics for operators and admin (revenue, monthly volume, top specialties)
 - Admin doctor approval/verification, user suspend/reactivate and role management, transaction audit
@@ -48,7 +48,7 @@ Without `MONGODB_URI` the server runs in **in-memory mode** and seeds demo data 
 
 ### Environment Variables
 
-See `.env.example`. Main ones: `MONGODB_URI`, `JWT_SECRET`, `CLIENT_URL`, `SERVER_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, `GEMINI_API_KEY`, `PORT`.
+See `.env.example`. Main ones: `MONGODB_URI`, `JWT_SECRET`, `CLIENT_URL`, `SERVER_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `STRIPE_SECRET_KEY`, `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, `GEMINI_API_KEY`, `PORT`.
 
 Google OAuth redirect URI to register: `<SERVER_URL>/api/auth/google/callback`.
 
@@ -61,7 +61,7 @@ Google OAuth redirect URI to register: `<SERVER_URL>/api/auth/google/callback`.
 | Doctors | `GET /api/doctors` (filter/sort/paginate), `GET /api/doctors/featured`, `GET /api/doctors/:id`, `GET /api/departments` |
 | Slots | `GET /api/slots/doctor/:doctorId`, `GET /api/slots/my`, `POST /api/slots`, `PATCH /api/slots/:id`, `DELETE /api/slots/:id` |
 | Appointments | `POST /api/appointments`, `GET /api/appointments/my`, `PATCH /api/appointments/:id/cancel`, `GET /api/appointments/queue`, `PATCH /api/appointments/:id/status`, `PATCH /api/appointments/:id/prescription`, `GET /api/appointments` (admin) |
-| Payments | `POST /api/payments/init`, `POST /api/payments/demo/confirm`, `POST /api/payments/success`, `/fail`, `/cancel`, `/ipn`, `GET /api/payments/my` |
+| Payments | `POST /api/payments/init`, `POST /api/payments/demo/confirm`, `GET /api/payments/stripe/success`, `POST /api/payments/success`, `/fail`, `/cancel`, `/ipn`, `GET /api/payments/my` |
 | Analytics | `GET /api/analytics/operator`, `GET /api/analytics/admin` |
 | Admin | `GET /api/admin/doctors`, `GET /api/admin/doctors/pending`, `PATCH /api/admin/doctors/:id/approve`, `/reject`, `/verify`, `GET /api/admin/users`, `PATCH /api/admin/users/:id/status`, `/role`, `GET /api/admin/transactions`, `GET /api/admin/tickets` |
 | AI | `POST /api/ai/health-assistant` |
