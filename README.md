@@ -2,9 +2,9 @@
 
 Backend API for **CareSync**, a next-generation telehealth and specialist care booking platform (Assignment-10). Patients find verified specialists, book consultation slots, pay online and get AI-guided triage; doctors (operators) manage schedules and patient queues; admins verify doctors and monitor platform analytics.
 
-- **Live API:** _to be added after deployment_
-- **Client repository:** _to be added_
-- **Client live site:** _to be added_
+- **Live API:** https://caresync-server-4mdt.vercel.app
+- **Client repository:** https://github.com/zahidhasan25/caresync-client
+- **Client live site:** https://caresync-client-phi.vercel.app
 
 ## Tech Stack
 
